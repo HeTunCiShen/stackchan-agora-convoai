@@ -445,6 +445,28 @@ checklist runs end-to-end:
    Range B (audio loop is functional). Investigate during Task 10
    or a follow-up; may need Sentino-side fix to populate
    `agent_rtc_uid` in the conversation create response.
+11. **Framework crash on `display_weather` datastream action.**
+    Reproducible by asking the Agent about the weather. Stack trace
+    ends in `I2cDevice::ReadRegs` (Ft6336 touch poll), root cause is
+    I2C bus contention between the touchpad's 20 ms poll timer and
+    whatever the weather-card renderer is poking on the same I2C
+    bus (likely AXP2101 backlight or AW9523 LCD reset). The framework
+    file `main/boards/common/i2c_device.cc:34` uses `ESP_ERROR_CHECK`
+    (hard panic) instead of `ESP_ERROR_CHECK_WITHOUT_ABORT`, so a
+    transient I2C timeout crashes the device.
+
+    - This is a **pre-existing framework bug**, not introduced by the
+      Stack-chan board. Reproducible on m5stack-core-s3 too.
+    - Proper fix: add a mutex to `I2cDevice` covering the shared
+      I2C bus (framework-level work; belongs upstream).
+    - Quick patch (if needed for demo safety): one-line change to
+      `i2c_device.cc:34` swapping `ESP_ERROR_CHECK` →
+      `ESP_ERROR_CHECK_WITHOUT_ABORT`. Carries a `[needed-for-stackchan]`
+      tag for migration, but is otherwise tiny.
+    - **Range B mitigation**: Sentino agent persona prompt should
+      discourage proactive weather-card emission. Demo script avoids
+      "what's the weather?".
+
 10. **Audio quality tuning.** Mic sensitivity feels low and speaker
     output feels quiet. Several knobs:
     - `CoreS3AudioCodec` constructor sets `input_gain_ = 30` (ES7210

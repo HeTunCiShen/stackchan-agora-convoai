@@ -155,6 +155,43 @@ preserved in copies or substantial portions. Compliance:
 No code modification erases or moves the copyright header. Logger
 adaptation (M5Stack's `mclog` → ESP_LOG) is the only mechanical change.
 
+## What we borrow vs ignore from m5stack/StackChan's business layer
+
+The factory firmware at `m5stack/StackChan` contains much more than
+the two drivers we vendor — `firmware/main/apps/` and
+`firmware/main/stackchan/` together implement avatar animations,
+motion choreography, ESP-NOW remote, EzData cloud, an in-device app
+launcher, and so on. Most of this is **out of scope for Range B** but
+the decision deserves recording so future maintainers do not redo the
+analysis:
+
+| Module | Status | Reasoning |
+| --- | --- | --- |
+| `main/hal/drivers/PY32IOExpander_Class/` | **Vendored** | Hardware driver, MIT, clean ESP-IDF C++ |
+| `main/hal/drivers/SCServo_lib/` | **Vendored** | Hardware driver, MIT, clean ESP-IDF C++ |
+| `main/stackchan/avatar/` | **Future borrow candidate** | Frame data + cat-face artwork that defines the "Stack-chan look". If we later want to replicate the canonical Stack-chan visual instead of the framework's emoji set, we vendor the asset files. |
+| `main/stackchan/motion/` | **Future borrow candidate** | Named motion sequences (nod / shake / look-left / look-right) and interpolation curves. More elegant than our `sin()` sway. Could be vendored as pure data + a small interpreter. |
+| `main/stackchan/animation/` | **Possible borrow** | Easing functions. Small dependency, big visual improvement. |
+| `main/stackchan/modifiers/` | **Do not borrow** | Couples to mooncake / smooth_ui_toolkit; cost-prohibitive to extract. |
+| `main/apps/app_ai_agent` | **Do not borrow** | Implements the xiaozhi WebSocket protocol. Has nothing to do with our Agora link. |
+| `main/apps/app_avatar` | **Do not borrow** | Whole-app framework on top of mooncake — extracting it means rebuilding the application layer. |
+| `main/apps/app_launcher` / `app_setup` | **Do not borrow** | Desktop menu and settings UI; we use our own captive-portal provisioning. |
+| `main/apps/app_dance` | **Do not borrow** | Choreographed dance app, but the underlying motion scripts are reachable via `main/stackchan/motion/` instead. |
+| `main/apps/app_espnow_ctrl` | **Do not borrow** | ESP-NOW remote control, far beyond Range B. |
+| `main/apps/app_ezdata` | **Do not borrow** | M5Stack cloud service, conflicts with Sentino. |
+
+**Bottom line:**
+
+- **Range B (current demo):** nothing more from `m5stack/StackChan`.
+  EmoteDisplay + our simple `sin()` motion + state-mapped LEDs are
+  already the "speaks + moves + lights up" goal.
+- **Range C (future "looks like the real Stack-chan"):** vendor the
+  asset data from `main/stackchan/avatar/` and `main/stackchan/motion/`
+  as a new subdirectory under `vendor/m5stack-stackchan-MIT/`. Avoid
+  the `main/apps/` business layer entirely — that path leads to
+  re-grafting mooncake into our framework, which is exactly the γ
+  failure mode we rejected.
+
 ## Effect on the upstream-merge strategy
 
 See [docs/upstream-merge-strategy.md](../../upstream-merge-strategy.md).

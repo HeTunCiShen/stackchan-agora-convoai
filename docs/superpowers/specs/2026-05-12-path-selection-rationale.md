@@ -3,6 +3,87 @@
 - **Date:** 2026-05-12
 - **Companion to:** [2026-05-12-stackchan-agora-demo-design.md](2026-05-12-stackchan-agora-demo-design.md)
 - **Decision:** Proceed with **α'** (board-level reuse in framework + MIT-vendored drivers from `m5stack/StackChan`)
+- **Late amendment (Task 4):** `SCServo_lib` was found to be **GPL v3**, not MIT
+  as M5Stack's top-level `firmware/LICENSE` advertises. We do **not** vendor it.
+  We re-implement the Feetech SCS protocol from its public spec under MIT in
+  `main/boards/m5stack-stackchan/feetech_scs.{h,cc}`. See
+  [Late finding: SCServo_lib rejected (GPL v3 contamination)](#late-finding-scservo_lib-rejected-gpl-v3-contamination)
+  below for the full record.
+
+## Late finding: SCServo_lib rejected (GPL v3 contamination)
+
+> **This section overrides any inline claim further down that** `SCServo_lib`
+> **is "MIT-vendored". It is not. It is GPL v3.** Inline stale claims have
+> been marked but left in place for traceability.
+
+### What we found
+
+While starting Task 4 (vendor SCServo_lib) we discovered that
+`m5stack/StackChan` at commit `ea96a40` ships a license inconsistency:
+
+| Path inside upstream | License declared | Notes |
+| --- | --- | --- |
+| `firmware/LICENSE` | **MIT** (M5Stack Technology CO LTD, 2026) | Top-level claim |
+| `firmware/main/hal/drivers/PY32IOExpander_Class/` | MIT (SPDX headers in files) | Consistent |
+| `firmware/main/hal/drivers/SCServo_lib/LICENSE.txt` | **GPL v3** (FEETECH RC Model Co.,Ltd) | Inconsistent — overrides MIT |
+
+`SCServo_lib/LICENSE.txt` declares GPL v3 explicitly:
+
+```
+                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+ Copyright (c) 2025 FEETECH RC Model Co.,Ltd
+```
+
+This means **M5Stack's own factory firmware, as distributed, is effectively
+GPL v3** under the GPL v3 "viral" propagation rules — but that is M5Stack's
+problem to reconcile with their MIT top-level claim, not ours.
+
+### Why this is a hard block for our project
+
+Our firmware links the **Agora IoT SDK**, which is proprietary and shipped
+as binary-only static libs (`librtsa.a`, `libahpl.a`, `libagora-cjson.a`).
+GPL v3's section 5 ("Conveying Modified Source Versions") and section 6
+("Conveying Non-Source Forms") would force the **entire combined work**
+(our firmware + the Agora SDK) to be distributed under GPL v3, including
+"the corresponding source" of the proprietary SDK. We cannot satisfy that
+obligation — Agora does not release SDK source — so linking GPL v3 code
+into this firmware would put us in distribution-license violation the
+moment we ship anything.
+
+`docs/upstream-merge-strategy.md` already records the discipline: zero GPL
+contamination, period. This finding is the first concrete test of that
+discipline.
+
+### Decision
+
+| Option | Verdict |
+| --- | --- |
+| A. Vendor `SCServo_lib` as-is | **Rejected** — GPL v3 viral contamination |
+| B. Re-license M5Stack's copy under MIT | **Impossible** — we are not the copyright holder |
+| C. Re-implement the Feetech SCS protocol from public spec under MIT | **Selected** |
+
+Option C is **clean-room safe** because the Feetech SCS / Dynamixel-style
+serial protocol is publicly documented (datasheet + Robotis docs) and the
+wire format is not copyrightable. Our `feetech_scs.{h,cc}` therefore
+carries `SPDX-License-Identifier: MIT` plus an explicit one-line
+provenance note: "Implementation from public Feetech SCS protocol spec;
+not derived from any GPL source."
+
+Cost: roughly 120 lines of C++17 to cover the four operations we need
+(`Ping`, `WritePos`, `ReadPos`, plus checksum / framing). Trivial relative
+to the value of keeping the project distributable.
+
+### What changed in this rationale doc as a result
+
+- The "What ends up where" list no longer vendors `SCServo_lib`.
+- The "License attribution plan" no longer needs to preserve a GPL header
+  inside our tree (because no GPL source lives in our tree).
+- The `vendor/m5stack-stackchan-MIT/` tree only contains
+  `PY32IOExpander_Class` plus `LICENSE` / `README.md`. The `SCServo_lib`
+  subdirectory is **never created**.
+- The new `feetech_scs.{h,cc}` lives at the **board top level**, not under
+  `vendor/`, because it is original work, not vendored code.
 
 ## Why this document exists
 
@@ -88,9 +169,12 @@ and discovered:
    C++ class with the API we need
    (`setLedColor(idx, r, g, b)`, `refreshLeds()`, `digitalWrite`, etc.)
 4. SCS0009 driver lives at `firmware/main/hal/drivers/SCServo_lib/`
-5. Everything under `firmware/` is **MIT-licensed** (header:
-   `SPDX-FileCopyrightText: 2026 M5Stack Technology CO LTD` /
-   `SPDX-License-Identifier: MIT`)
+   — **but later found GPL v3, see [Late finding](#late-finding-scservo_lib-rejected-gpl-v3-contamination)
+   at the top of this doc**
+5. ~~Everything under `firmware/` is **MIT-licensed**~~ — claimed by
+   `firmware/LICENSE`, but `SCServo_lib/LICENSE.txt` inside contradicts
+   it with GPL v3 (Feetech). `PY32IOExpander_Class` is MIT and remains
+   vendorable.
 
 α' = α path unchanged, but Step 2a / 2c switch from "write own driver"
 to "vendor M5Stack's MIT driver, preserve the copyright header, adapt
@@ -129,15 +213,18 @@ disappears.
 
 **Vendored from `m5stack/StackChan` (under `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/`):**
 
-- `PY32IOExpander_Class.{hpp,cpp}` — LED + GPIO + ADC + PWM via I2C
-- `SCServo_lib/` — Feetech SCS protocol
+- `PY32IOExpander_Class.{hpp,cpp}` — LED + GPIO + ADC + PWM via I2C (MIT)
 - `LICENSE` (M5Stack's MIT) preserved verbatim
+- ~~`SCServo_lib/`~~ — **NOT vendored**, GPL v3, see [Late finding](#late-finding-scservo_lib-rejected-gpl-v3-contamination)
 
 **Written by us (under `main/boards/m5stack-stackchan/`):**
 
 - `config.h` — pin assignments, ES7210 channel mask, UART config
+- `feetech_scs.{h,cc}` — MIT clean-room re-implementation of Feetech SCS
+  protocol; replaces the GPL v3 `SCServo_lib` we cannot vendor
 - `m5stack_stackchan.cc` — `StackchanBoard` class
-- `stackchan_motion.{h,cc}` — non-blocking motion sequences
+- `stackchan_motion.{h,cc}` — non-blocking motion sequences (uses
+  `feetech_scs.h`)
 - `stackchan_rgb_led.{h,cc}` — state→colour mapping, calls vendored
   `PY32IOExpander_Class`
 - `sdkconfig.defaults` — board-level Kconfig
@@ -168,7 +255,7 @@ analysis:
 | Module | Status | Reasoning |
 | --- | --- | --- |
 | `main/hal/drivers/PY32IOExpander_Class/` | **Vendored** | Hardware driver, MIT, clean ESP-IDF C++ |
-| `main/hal/drivers/SCServo_lib/` | **Vendored** | Hardware driver, MIT, clean ESP-IDF C++ |
+| `main/hal/drivers/SCServo_lib/` | **Rejected (GPL v3)** | Re-implemented as own MIT driver `feetech_scs.{h,cc}`. See [Late finding](#late-finding-scservo_lib-rejected-gpl-v3-contamination). |
 | `main/stackchan/avatar/` | **Future borrow candidate** | Frame data + cat-face artwork that defines the "Stack-chan look". If we later want to replicate the canonical Stack-chan visual instead of the framework's emoji set, we vendor the asset files. |
 | `main/stackchan/motion/` | **Future borrow candidate** | Named motion sequences (nod / shake / look-left / look-right) and interpolation curves. More elegant than our `sin()` sway. Could be vendored as pure data + a small interpreter. |
 | `main/stackchan/animation/` | **Possible borrow** | Easing functions. Small dependency, big visual improvement. |

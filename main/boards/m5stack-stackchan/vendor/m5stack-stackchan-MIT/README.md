@@ -15,31 +15,36 @@ unchanged. See
 [../../../docs/superpowers/specs/2026-05-12-path-selection-rationale.md](../../../../docs/superpowers/specs/2026-05-12-path-selection-rationale.md)
 for the broader why-we-vendor decision.
 
-## Directory contents (when populated by Task 4 and Task 5)
+## Directory contents (when populated by Task 5)
 
 ```
 vendor/m5stack-stackchan-MIT/
 ├── LICENSE                       # M5Stack's MIT, verbatim
 ├── README.md                     # this file
-├── m5log_shim.h                  # mclog::tagInfo() → ESP_LOG shim
-├── PY32IOExpander_Class/
-│   ├── PY32IOExpander_Class.hpp  # from firmware/main/hal/drivers/...
-│   └── PY32IOExpander_Class.cpp
-└── SCServo_lib/
-    └── src/                      # from firmware/main/hal/drivers/...
-        ├── INST.h
-        ├── SCS.h / SCS.cpp
-        ├── SCSCL.h / SCSCL.cpp
-        ├── SCSerial.h / SCSerial.cpp
-        └── SCServo.h
+└── PY32IOExpander_Class/
+    ├── PY32IOExpander_Class.hpp  # from firmware/main/hal/drivers/...
+    └── PY32IOExpander_Class.cpp
 ```
+
+> **`SCServo_lib/` is intentionally absent.** M5Stack's upstream copy
+> ships a `LICENSE.txt` that declares **GPL v3** (Copyright FEETECH RC
+> Model Co., Ltd), even though M5Stack's top-level `firmware/LICENSE`
+> advertises MIT. Linking GPL v3 code into our firmware would force
+> the entire combined work — including the proprietary Agora IoT SDK
+> static libs — to be distributed under GPL v3, which we cannot
+> comply with. The project therefore **re-implements the Feetech SCS
+> protocol from the public spec under MIT** at
+> `../../feetech_scs.{h,cc}` (note: at the board top level, **not**
+> under this `vendor/` tree, because it is original work). See
+> `docs/superpowers/specs/2026-05-12-path-selection-rationale.md`
+> §"Late finding: SCServo_lib rejected (GPL v3 contamination)" for
+> the full rationale.
 
 ## What we DO NOT need
 
-- **No SCServo UART adapter.** `SCSerial::begin(uart_port_t, int baud,
-  int tx_pin, int rx_pin, int buf_size=1024)` already does
+- **No SCServo UART adapter.** Our `feetech_scs.cc` calls
   `uart_driver_install` + `uart_param_config` + `uart_set_pin`
-  internally. Pass the pins/baud directly.
+  directly in `FeetechScsBus::Begin()`.
 - **No PY32 protocol wrapper class.** `PY32IOExpander_Class` is itself
   the API surface; instantiate directly and call its methods.
 
@@ -96,52 +101,41 @@ push-pull during init (see "RGB init sequence" below).
 - `setPwmDuty / setPwmFrequency` — channels 0..3
 - `readDeviceUID / readVersion`
 
-## SCServo_lib — API summary
+## Feetech SCS — handled by our own MIT driver
 
-Class hierarchy: `SCS` → `SCSerial` → `SCSCL` (SCS-class commands).
-Use `SCSCL`.
-
-```cpp
-SCSCL bus;
-bus.begin(UART_NUM_1, 1000000, /*tx*/6, /*rx*/7);  // self-contained; no adapter
-```
-
-### Position / motion control
+The SCS protocol layer lives at the **board top level** (not under
+`vendor/`) as `main/boards/m5stack-stackchan/feetech_scs.{h,cc}`. It is
+original work, clean-room re-implemented from the public Feetech /
+Dynamixel-style protocol spec, MIT-licensed. The API exposed is
+deliberately minimal — only what Stack-chan motion needs:
 
 ```cpp
-// Set goal position; raw 0..1023, time in ms, speed (use 0 for instant)
-bus.WritePos(uint8_t id, uint16_t pos, uint16_t time, uint16_t speed);
+stackchan::FeetechScsBus bus;
+bus.Begin(UART_NUM_1, 1000000, /*tx*/GPIO_NUM_6, /*rx*/GPIO_NUM_7);
 
-// Switch between position and PWM modes
-bus.SwitchMode(int id, uint8_t mode);  // 0=Position, 1=PWM
-
-// PWM (continuous-rotation) — values 0..1023
-bus.WritePWM(uint8_t id, int16_t pwm);
-
-// Read back
-int bus.ReadPos(int id);            // current raw position
-int bus.ReadMove(int id);           // moving status (non-zero = moving)
-int bus.ReadLoad(int id);           // output % (0..1000)
-int bus.ReadVoltage(int id);
-int bus.ReadTemper(int id);
-
-// Torque
-bus.EnableTorque(uint8_t id, uint8_t enable);    // 0=off, 1=on
-int bus.ReadToqueEnable(int id);
+bool ok = bus.Ping(/*id*/1);
+bus.WritePos(/*id*/1, /*pos*/460, /*time_ms*/200, /*speed*/0);
+int present = bus.ReadPos(/*id*/2);
 ```
 
-### Stack-chan servo IDs and ranges (from factory firmware)
+Notably **absent** compared to M5Stack's vendored `SCSCL` API:
+`SwitchMode` (PWM/continuous mode), `WritePWM`, `ReadMove`, `ReadLoad`,
+`ReadVoltage`, `ReadTemper`, `EnableTorque`. None are needed for
+Range B head motion; they can be added later if Range C requires them.
+
+### Stack-chan servo IDs and ranges (from factory firmware reference)
 
 | Axis | ID | Default zero pos | Raw range | Notes |
 | --- | --- | --- | --- | --- |
-| Yaw (X, horizontal) | 1 | 460 | 0..1000 | Supports PWM mode (continuous) |
+| Yaw (X, horizontal) | 1 | 460 | 0..1000 | (Continuous mode not exposed by our driver) |
 | Pitch (Y, vertical) | 2 | 620 | 0..1000 | Position mode only |
 
-Conversion (from `hal_servo.cpp`):
+Conversion (from `hal_servo.cpp`, used only as a numerical reference):
 - `raw_pos = zero_pos + degrees * 16 / 50` (i.e., 1 raw step = 0.3125°)
 - M5Stack stores per-servo zero positions in NVS under namespace
-  `"servo"`, keys `"zero_pos_1"` / `"zero_pos_2"` — we can either
-  reuse this convention or hard-code defaults
+  `"servo"`, keys `"zero_pos_1"` / `"zero_pos_2"`. Whether to reuse this
+  convention or hard-code defaults is decided by `StackchanMotion`, not
+  by the SCS driver.
 
 ## RGB init sequence (factory firmware reference)
 
@@ -171,37 +165,30 @@ for (int i = 0; i < 12; ++i) py32.setLedColor(i, 0, 0, 0);
 py32.refreshLeds();
 ```
 
-## Servo init sequence (factory firmware reference)
-
-From `hal_servo.cpp`:
+## Servo init sequence (our own driver)
 
 ```cpp
 // VM rail must already be ON via py32.digitalWrite(0, true)
-SCSCL bus;
-bus.begin(UART_NUM_1, /*baud*/1000000, /*tx*/6, /*rx*/7);
+stackchan::FeetechScsBus bus;
+bus.Begin(UART_NUM_1, /*baud*/1000000, /*tx*/GPIO_NUM_6, /*rx*/GPIO_NUM_7);
 
-// PING both servos as a liveness check; abort/retry on failure
-// (PING is a built-in instruction in the protocol — exposed by SCS base class)
+// PING both servos as a liveness check before issuing motion commands.
+if (!bus.Ping(1) || !bus.Ping(2)) {
+    ESP_LOGW(TAG, "servo ping failed; check VM rail and wiring");
+}
 ```
 
 ## `mclog` shim plan
 
-The vendored sources (especially `hal_*.cpp`, but **not** the driver
-headers/impls themselves) include `<mooncake_log.h>` and call
-`mclog::tagInfo(tag, fmt, ...)`. We are NOT vendoring the M5Stack
-factory `hal_*.cpp` files — we re-implement that wiring in
-`stackchan_motion.cc` / `stackchan_rgb_led.cc` using `ESP_LOG`
-directly. So for the **headers** and **driver impls** we vendor, no
-shim is needed (they don't call mclog directly — only the factory
-wrapper files do).
-
-The `m5log_shim.h` file in this directory is therefore **optional**
-and can be omitted unless we hit an mclog reference during the
-build.
+The PY32 driver impl/headers we vendor do **not** call `mclog`
+directly — only M5Stack's factory wrapper files (`hal_*.cpp`) do, and
+we are not vendoring those. We re-implement the wiring in
+`stackchan_motion.cc` / `stackchan_rgb_led.cc` using `ESP_LOG`. No
+shim file is required at this time.
 
 ## Bottom line for implementation
 
-When Tasks 4 / 5 / 6 / 7 land, the actual call pattern in our
+When Tasks 5 / 6 / 7 land, the actual call pattern in our
 `StackchanBoard` will be:
 
 ```cpp
@@ -217,8 +204,7 @@ py32_->setDriveMode(13, false);
 py32_->setLedCount(12);
 
 // In StackchanBoard::InitializeServos()
-scs_ = new SCSCL();
-scs_->begin(UART_NUM_1, 1000000, 6, 7);
+scs_bus_.Begin(UART_NUM_1, 1000000, GPIO_NUM_6, GPIO_NUM_7);
 // PING optional but recommended
 
 // Per-frame LED render (in StackchanRgbLed task)
@@ -226,7 +212,7 @@ for (int i = 0; i < 12; ++i) py32_->setLedColor(i, r[i], g[i], b[i]);
 py32_->refreshLeds();
 
 // Per-state servo write (in StackchanMotion task)
-scs_->WritePos(/*id*/1, /*pos*/460 + delta, /*time*/200, /*speed*/0);
+scs_bus_.WritePos(/*id*/1, /*pos*/460 + delta, /*time_ms*/200, /*speed*/0);
 ```
 
 ## Upstream provenance
@@ -234,8 +220,10 @@ scs_->WritePos(/*id*/1, /*pos*/460 + delta, /*time*/200, /*speed*/0);
 - Repo: https://github.com/m5stack/StackChan
 - Commit: ea96a40bdcfb69dfabb1bb3cd1dfc373e814a24f
 - Source paths within upstream:
-  - `firmware/main/hal/drivers/PY32IOExpander_Class/PY32IOExpander_Class.{hpp,cpp}`
-  - `firmware/main/hal/drivers/SCServo_lib/src/*`
+  - `firmware/main/hal/drivers/PY32IOExpander_Class/PY32IOExpander_Class.{hpp,cpp}` (MIT — vendored)
+  - ~~`firmware/main/hal/drivers/SCServo_lib/src/*`~~ — **GPL v3, NOT vendored**;
+    Feetech SCS protocol re-implemented from public spec under MIT at
+    `main/boards/m5stack-stackchan/feetech_scs.{h,cc}`
   - `firmware/LICENSE` (copied to this directory as `LICENSE`)
 - Reference wiring (NOT vendored, used as a model):
   - `firmware/main/hal/hal_io_expander.cpp`

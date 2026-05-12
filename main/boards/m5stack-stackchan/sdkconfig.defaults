@@ -17,3 +17,17 @@
 # = false in config.h to get the software_ref(common) AEC path
 # already validated on esp-vocat.
 CONFIG_USE_DEVICE_AEC=y
+
+# Override the project-default Sentino agent for Stack-chan testing.
+# Agent 01f196d9-... is configured (server side) to NOT push display_*
+# datastream actions, which sidesteps the framework's I2C contention
+# crash on display_weather (see spec Open Question #11). Other agents
+# stay available in the dropdown so we can A/B during demo prep.
+#
+# NOTE: NVS-stored agentId (set during captive-portal provisioning)
+# overrides this compile-time default. To make this default take
+# effect on a previously-provisioned device, run
+# `idf.py erase-flash flash monitor` and re-pick from the captive
+# portal dropdown.
+CONFIG_SENTINO_DEFAULT_AGENT_ID="01f196d9-af4e-4441-bbc5-35d3d8ede652"
+CONFIG_SENTINO_AGENT_OPTIONS_JSON="[{\"id\":\"01f196d9-af4e-4441-bbc5-35d3d8ede652\",\"label\":\"No datastream\"},{\"id\":\"aa588e26-b980-42a2-9d66-da04c162bfcc\",\"label\":\"Agent A\"},{\"id\":\"abb54559-dafd-443a-91ea-c8fc62fad078\",\"label\":\"Agent B\"},{\"id\":\"6cda06c2-ecf3-4437-a355-bdc0eb5c1a82\",\"label\":\"Agent emotion\"}]"

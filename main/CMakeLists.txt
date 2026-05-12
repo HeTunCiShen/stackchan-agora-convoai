@@ -766,13 +766,23 @@ if(MANUFACTURER)
         ${CMAKE_CURRENT_SOURCE_DIR}/boards/${MANUFACTURER}/${BOARD_TYPE}/*.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/boards/${MANUFACTURER}/${BOARD_TYPE}/*.c
     )
+    set(_BOARD_CMAKE "${CMAKE_CURRENT_SOURCE_DIR}/boards/${MANUFACTURER}/${BOARD_TYPE}/CMakeLists.txt")
 else()
     file(GLOB BOARD_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.c
     )
+    set(_BOARD_CMAKE "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/CMakeLists.txt")
 endif()
 list(APPEND SOURCES ${BOARD_SOURCES})
+
+# Optional per-board CMakeLists hook — pulls in vendored .cpp sources or
+# extra include directories that the top-level *.cc / *.c glob misses.
+# [needed-for-stackchan]
+if(EXISTS "${_BOARD_CMAKE}")
+    include("${_BOARD_CMAKE}")
+endif()
+unset(_BOARD_CMAKE)
 
 # Select audio processor according to Kconfig
 if(CONFIG_USE_AUDIO_PROCESSOR)

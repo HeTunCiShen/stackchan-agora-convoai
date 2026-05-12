@@ -68,6 +68,21 @@
 
 #define XCLK_FREQ_HZ 20000000
 
- 
+// Stack-chan base — SCS0009 servo bus
+#define STACKCHAN_SCS_UART_PORT  UART_NUM_1
+#define STACKCHAN_SCS_TX_GPIO    GPIO_NUM_6
+#define STACKCHAN_SCS_RX_GPIO    GPIO_NUM_7
+#define STACKCHAN_SCS_BAUD       1000000
+
+#define STACKCHAN_SERVO_ID_X     1
+#define STACKCHAN_SERVO_ID_Y     2
+
+// Factory zero positions from m5stack/StackChan hal_servo.cpp.
+// Raw range is 0..1000 (software-limited; protocol allows 0..1023).
+#define STACKCHAN_SERVO_X_CENTER 460
+#define STACKCHAN_SERVO_Y_CENTER 620
+
+// PY32IOExpander pins
+#define STACKCHAN_PY32_VM_EN_PIN 0
 
 #endif // _BOARD_CONFIG_H_

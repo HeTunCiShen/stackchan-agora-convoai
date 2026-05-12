@@ -15,6 +15,9 @@
 #include <esp_timer.h>
 #include "esp_video.h"
 
+#include "PY32IOExpander_Class.hpp"
+#include "stackchan_motion.h"
+
 #define TAG "StackchanBoard"
 
 class Pmic : public Axp2101 {
@@ -126,6 +129,8 @@ private:
     EspVideo* camera_;
     esp_timer_handle_t touchpad_timer_;
     PowerSaveTimer* power_save_timer_;
+    m5::PY32IOExpander_Class* py32_ = nullptr;
+    stackchan::StackchanMotion* motion_ = nullptr;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -190,6 +195,36 @@ private:
         ESP_LOGI(TAG, "Init AW9523");
         aw9523_ = new Aw9523(i2c_bus_, 0x58);
         vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    void InitializePy32() {
+        // PY32L020 can take up to ~1.2 s after VBUS to respond on I2C;
+        // matches the retry pattern in m5stack/StackChan hal_io_expander.cpp.
+        py32_ = new m5::PY32IOExpander_Class(i2c_bus_);
+        const uint32_t deadline = (esp_timer_get_time() / 1000) + 1200;
+        while ((esp_timer_get_time() / 1000) < deadline) {
+            if (py32_->begin()) {
+                ESP_LOGI(TAG, "PY32 ready");
+                return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        ESP_LOGE(TAG, "PY32 begin timeout — motion + RGB will be disabled");
+        delete py32_;
+        py32_ = nullptr;
+    }
+
+    void InitializeMotion() {
+        if (!py32_) {
+            ESP_LOGW(TAG, "skipping motion init — no PY32");
+            return;
+        }
+        motion_ = new stackchan::StackchanMotion(*py32_);
+        if (!motion_->Start()) {
+            ESP_LOGW(TAG, "motion Start() failed; servos disabled");
+            delete motion_;
+            motion_ = nullptr;
+        }
     }
 
     void PollTouchpad() {
@@ -336,11 +371,13 @@ public:
         InitializeI2c();
         InitializeAxp2101();
         InitializeAw9523();
+        InitializePy32();
         I2cDetect();
         InitializeSpi();
         InitializeIli9342Display();
         InitializeCamera();
         InitializeFt6336TouchPad();
+        InitializeMotion();
         GetBacklight()->RestoreBrightness();
     }
 

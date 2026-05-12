@@ -423,9 +423,12 @@ checklist runs end-to-end:
    engineering required.
 5. ~~**SCS0009 baud rate.**~~ **RESOLVED** — encoded in the
    vendored SCServo_lib. Read it once during Pre-Step-0.
-6. **Mic channel mapping** in `cores3_audio_codec.cc:67`. Verify
-   `MIC1 | MIC2 | MIC3` is correct for Stack-chan's physical mic
-   routing during Step 0 validation. May need `MIC2 | MIC3 | MIC4`.
+6. ~~**Mic channel mapping**~~ **RESOLVED (Task 3)** — borrowed-shell
+   validation showed the real mic is on TDM slot 0, not slot 1 as
+   assumed by `m5stack-core-s3`. Fix: switched the board to
+   `software_ref(common)` path via `AUDIO_INPUT_REFERENCE=false` +
+   `ES7210_SEL_MIC1` only + `BOARD_TYPE_M5STACK_STACKCHAN` added to
+   `USE_DEVICE_AEC` Kconfig whitelist. AEC validated on hardware.
 7. **Primary chat trigger** — LCD FT6336U short-press (already in
    m5stack-core-s3) vs Si12T 3-zone touch on the head (more natural
    for a desktop robot but needs a new I2C driver). Default is
@@ -433,6 +436,25 @@ checklist runs end-to-end:
 8. **`dependencies.lock` is `.gitignore`d.** Unusual for ESP-IDF
    projects. Discuss with upstream colleague at migration time
    (see [docs/upstream-merge-strategy.md](../../upstream-merge-strategy.md)).
+9. **State UI never transitions to "speaking".** Observed during
+   Task 3 voice validation: conversation works (Agent replies
+   audibly, AEC works), but `Application` state stays on
+   `listening` throughout. Likely cause: Sentino response carries
+   `agent_uid_hint=0`, so the framework cannot bind remote audio
+   (UID e.g. 10541) to "Agent is speaking" state. Cosmetic for
+   Range B (audio loop is functional). Investigate during Task 10
+   or a follow-up; may need Sentino-side fix to populate
+   `agent_rtc_uid` in the conversation create response.
+10. **Audio quality tuning.** Mic sensitivity feels low and speaker
+    output feels quiet. Several knobs:
+    - `CoreS3AudioCodec` constructor sets `input_gain_ = 30` (ES7210
+      register; range is per-driver, often 0..30)
+    - Framework `output_volume_` defaults to 10 and persists in NVS
+      (`audio` namespace, key `output_volume`); raise default or
+      call `SetOutputVolume()` from board ctor
+    - `AW88298` codec config in `CoreS3AudioCodec::CoreS3AudioCodec`
+      has `pa_voltage`, `codec_dac_voltage`, `pa_gain` — adjustable
+    Address all three together during Task 10 polish.
 
 ## Decision record
 

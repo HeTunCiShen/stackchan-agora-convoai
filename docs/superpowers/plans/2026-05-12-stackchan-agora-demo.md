@@ -498,15 +498,18 @@ purposes (see docs/custom-board.md warning)."
 
 ---
 
-## Task 4: Step 2a — Vendor SCServo_lib + ESP-IDF UART adapter
+## Task 4: Step 2a — Vendor SCServo_lib (no adapter needed)
 
-Copy M5Stack's MIT-licensed SCServo_lib into the vendor subdirectory with its copyright header preserved. Wire its abstract serial-IO callbacks to ESP-IDF's UART driver. Verify the build produces a binary that includes the library.
+Copy M5Stack's MIT-licensed SCServo_lib into the vendor subdirectory
+with its copyright header preserved. **Task 1 recon discovered that
+`SCSerial::begin(uart_port_t, baud, tx, rx, buf_size)` already wires
+ESP-IDF `uart_driver_install` / `uart_param_config` / `uart_set_pin`
+internally** — the `scservo_uart_adapter.{h,cc}` originally planned
+in Step 4 is NOT needed. Skip steps that build it.
 
 **Files:**
 - Create: `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/LICENSE`
 - Create: `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/SCServo_lib/...` (multiple)
-- Create: `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/m5log_shim.h`
-- Create: `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/scservo_uart_adapter.{h,cc}`
 - Modify: `main/boards/m5stack-stackchan/CMakeLists.txt` (if board-level CMakeLists exists; otherwise the parent build picks up sources automatically — verify)
 
 - [ ] **Step 1: Copy the MIT license verbatim**
@@ -540,145 +543,22 @@ head -5 main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/SCServo_lib/s
 
 Expected to see `SPDX-FileCopyrightText` / `SPDX-License-Identifier: MIT`. If they're not in M5Stack's version, that's OK — the LICENSE file at the vendor root covers them.
 
-- [ ] **Step 3: Create the logger shim**
+- [ ] **Step 3: (skipped — no logger shim needed)**
 
-Write `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/m5log_shim.h`:
+Task 1 recon confirmed the vendored driver headers and impls do
+**not** use `mclog` directly — only the M5Stack factory wrapper files
+(`hal_io_expander.cpp` / `hal_servo.cpp`) do, and we are NOT vendoring
+those. If a build error during Step 6 mentions `mooncake_log.h` or
+`mclog::`, then create `m5log_shim.h` matching the macros in the
+offending file. Otherwise skip.
 
-```cpp
-/*
- * SPDX-License-Identifier: MIT
- *
- * Logger shim — maps M5Stack's mclog macros to ESP_LOG so the
- * vendored sources compile inside this project without modification.
- * If the vendored sources do not use mclog, this file is unused but
- * still safe to include.
- */
-#pragma once
-#include "esp_log.h"
+- [ ] **Step 4: (skipped — no UART adapter needed)**
 
-#ifndef MCLOG_TAG
-#define MCLOG_TAG "stackchan-vendor"
-#endif
-
-#define mclog_tag(tag, fmt, ...)  ESP_LOGI(tag, fmt, ##__VA_ARGS__)
-#define mclog_info(fmt, ...)      ESP_LOGI(MCLOG_TAG, fmt, ##__VA_ARGS__)
-#define mclog_warn(fmt, ...)      ESP_LOGW(MCLOG_TAG, fmt, ##__VA_ARGS__)
-#define mclog_error(fmt, ...)     ESP_LOGE(MCLOG_TAG, fmt, ##__VA_ARGS__)
-#define mclog_debug(fmt, ...)     ESP_LOGD(MCLOG_TAG, fmt, ##__VA_ARGS__)
-```
-
-If during Task 1 you found that M5Stack uses different logger macro names (e.g., `mclog::info`, `MCLOG_I`), expand this shim accordingly. The principle: vendored source compiles untouched; substitution happens here.
-
-- [ ] **Step 4: Write the SCServo UART adapter**
-
-Write `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/scservo_uart_adapter.h`:
-
-```cpp
-/*
- * SPDX-License-Identifier: MIT
- *
- * Adapter from SCServo_lib's abstract serial-IO interface to
- * ESP-IDF uart_driver. SCServo_lib (M5Stack/StackChan) is vendored
- * in this same directory; this adapter is our own glue code.
- */
-#pragma once
-
-#include <cstddef>
-#include <cstdint>
-#include "driver/uart.h"
-#include "SCServo_lib/src/SCSerial.h"  // adjust if include path differs
-
-namespace stackchan {
-
-class EspIdfScsUart : public SCSerial {
-public:
-    EspIdfScsUart(uart_port_t port, int tx_gpio, int rx_gpio, int baud);
-    bool begin();
-    ~EspIdfScsUart();
-
-protected:
-    // The exact virtual signature comes from Task 1 Step 3 findings.
-    // SCServo_lib typically declares something like these — adjust
-    // names/signatures to match the vendored header exactly:
-    int writeSCS(uint8_t* nDat, int nLen) override;
-    int readSCS(uint8_t* nDat, int nLen) override;
-    int writeSCS(uint8_t bDat) override;
-    void flushSCS() override;
-
-private:
-    uart_port_t _port;
-    int _tx;
-    int _rx;
-    int _baud;
-};
-
-}  // namespace stackchan
-```
-
-Write `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/scservo_uart_adapter.cc`:
-
-```cpp
-/*
- * SPDX-License-Identifier: MIT
- */
-#include "scservo_uart_adapter.h"
-
-#include "esp_log.h"
-
-namespace stackchan {
-
-static constexpr char TAG[] = "ScsUart";
-static constexpr int RX_BUF_SIZE = 256;
-
-EspIdfScsUart::EspIdfScsUart(uart_port_t port, int tx_gpio, int rx_gpio, int baud)
-    : _port(port), _tx(tx_gpio), _rx(rx_gpio), _baud(baud) {}
-
-bool EspIdfScsUart::begin() {
-    const uart_config_t cfg = {
-        .baud_rate = _baud,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .rx_flow_ctrl_thresh = 0,
-        .source_clk = UART_SCLK_DEFAULT,
-        .flags = {},
-    };
-    if (uart_driver_install(_port, RX_BUF_SIZE * 2, 0, 0, nullptr, 0) != ESP_OK) {
-        ESP_LOGE(TAG, "uart_driver_install failed");
-        return false;
-    }
-    if (uart_param_config(_port, &cfg) != ESP_OK) return false;
-    if (uart_set_pin(_port, _tx, _rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) return false;
-    ESP_LOGI(TAG, "SCS UART up: port=%d tx=%d rx=%d baud=%d", _port, _tx, _rx, _baud);
-    return true;
-}
-
-EspIdfScsUart::~EspIdfScsUart() {
-    uart_driver_delete(_port);
-}
-
-int EspIdfScsUart::writeSCS(uint8_t* nDat, int nLen) {
-    return uart_write_bytes(_port, reinterpret_cast<const char*>(nDat), nLen);
-}
-
-int EspIdfScsUart::writeSCS(uint8_t bDat) {
-    return uart_write_bytes(_port, reinterpret_cast<const char*>(&bDat), 1);
-}
-
-int EspIdfScsUart::readSCS(uint8_t* nDat, int nLen) {
-    // 20 ms timeout — adjust during Task 6 if servos time out under load
-    return uart_read_bytes(_port, nDat, nLen, pdMS_TO_TICKS(20));
-}
-
-void EspIdfScsUart::flushSCS() {
-    uart_flush(_port);
-}
-
-}  // namespace stackchan
-```
-
-**Important:** the method names and signatures here are templates. Use the **actual** names you found in Task 1 Step 3 (in `SCSerial.h`). If they differ — for example `writeSCS(uint8_t, uint8_t)` instead of `writeSCS(uint8_t*, int)` — change the overrides in this adapter to match exactly.
+Task 1 recon confirmed `SCSerial::begin(uart_port_t, int baud, int
+tx_pin, int rx_pin, int buf_size=1024)` already calls
+`uart_driver_install` + `uart_param_config` + `uart_set_pin` for us.
+The board / motion code calls `SCSCL::begin(UART_NUM_1, 1000000, 6, 7)`
+directly. No adapter class to write.
 
 - [ ] **Step 5: Ensure the board CMakeLists picks up vendored sources**
 
@@ -842,14 +722,13 @@ If Task 1 Step 4 revealed different servo IDs (M5Stack may have assigned `0x14` 
 
 #include "device_state.h"
 #include "vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/PY32IOExpander_Class.hpp"
-#include "vendor/m5stack-stackchan-MIT/scservo_uart_adapter.h"
 #include "vendor/m5stack-stackchan-MIT/SCServo_lib/src/SCSCL.h"
 
 namespace stackchan {
 
 class StackchanMotion {
 public:
-    StackchanMotion(m5::PY32IOExpander_Class& expander, EspIdfScsUart& uart);
+    explicit StackchanMotion(m5::PY32IOExpander_Class& expander);
     ~StackchanMotion();
 
     bool Start();           // creates the motion task, enables VM rail
@@ -870,8 +749,7 @@ private:
     void TickError(uint32_t t_ms);
 
     m5::PY32IOExpander_Class& _expander;
-    EspIdfScsUart& _uart;
-    SCSCL _servo;  // SCServo_lib's SCS-class controller, fed by _uart
+    SCSCL _servo;  // self-contained; Start() calls _servo.begin(uart, baud, tx, rx)
     std::atomic<DeviceState> _state{DeviceState::kIdle};  // adjust if framework uses a different enum
     TaskHandle_t _task = nullptr;
     bool _vm_on = false;
@@ -904,12 +782,11 @@ static constexpr char TAG[] = "Motion";
 
 namespace stackchan {
 
-StackchanMotion::StackchanMotion(m5::PY32IOExpander_Class& expander,
-                                 EspIdfScsUart& uart)
-    : _expander(expander), _uart(uart) {
-    // SCSCL needs a pointer to the underlying SCSerial. Adjust to the
-    // exact constructor signature found in Task 1.
-    _servo.pSerial = &_uart;
+StackchanMotion::StackchanMotion(m5::PY32IOExpander_Class& expander)
+    : _expander(expander) {
+    // SCSCL inherits SCSerial which has built-in ESP-IDF uart_driver
+    // wiring (per Task 1 recon). Start() calls _servo.begin() with
+    // pins/baud from config.h. Nothing more needed in the ctor.
 }
 
 StackchanMotion::~StackchanMotion() {
@@ -917,10 +794,23 @@ StackchanMotion::~StackchanMotion() {
 }
 
 bool StackchanMotion::Start() {
-    EnableVm(true);
-    vTaskDelay(pdMS_TO_TICKS(50));  // let VM stabilise
+    // 1. Configure VM pin once (output, pull-up) — required before digitalWrite
+    _expander.setDirection(0, true);
+    _expander.setPullMode(0, true);
 
-    // PING the servos to confirm they're alive before centring
+    // 2. Power up VM rail
+    EnableVm(true);
+    vTaskDelay(pdMS_TO_TICKS(200));  // let VM stabilise (matches factory firmware)
+
+    // 3. Bring up SCS bus — SCSerial::begin handles UART driver install
+    if (!_servo.begin(STACKCHAN_SCS_UART_PORT, STACKCHAN_SCS_BAUD,
+                      STACKCHAN_SCS_TX_GPIO, STACKCHAN_SCS_RX_GPIO)) {
+        ESP_LOGE(TAG, "SCSCL begin failed");
+        return false;
+    }
+
+    // 4. PING the servos to confirm they're alive before centring.
+    //    SCSCL inherits Ping() from the SCS base class.
     if (_servo.Ping(STACKCHAN_SERVO_ID_X) < 0 ||
         _servo.Ping(STACKCHAN_SERVO_ID_Y) < 0) {
         ESP_LOGE(TAG, "servo PING failed (X or Y) — check VM rail + ID assignment");
@@ -944,22 +834,19 @@ void StackchanMotion::OnStateChange(DeviceState s) {
 }
 
 // ---- VM rail control ----
+// Per Task 1 recon (m5stack/StackChan hal_io_expander.cpp): VM_EN is
+// PY32 pin 0. setDirection + setPullMode happen once in Start();
+// here we just toggle the level.
 void StackchanMotion::EnableVm(bool on) {
     if (on == _vm_on) return;
-    // *** Replace the next line with the exact call discovered in
-    //     Task 1 Step 2. Common shapes:
-    //       _expander.enableVm(on);
-    //       _expander.digitalWrite(kVmEnPin, on);
-    //     If using digitalWrite, kVmEnPin should be a constant set
-    //     from the M5Stack hal_io_expander.cpp findings.
-    _expander.digitalWrite(/*VM_EN pin*/0, on);  // FIX after Task 1
+    _expander.digitalWrite(0, on);
     _vm_on = on;
     ESP_LOGI(TAG, "VM rail %s", on ? "ON" : "OFF");
 }
 
 void StackchanMotion::WritePos(uint8_t id, int16_t pos, uint16_t time_ms) {
-    // 1000 = move speed (SCS0009 raw); adjust if needed
-    _servo.WritePos(id, pos, time_ms, /*speed*/1000);
+    // SCSCL::WritePos(id, pos, time, speed) — speed=0 means use time only
+    _servo.WritePos(id, pos, time_ms, /*speed*/0);
 }
 
 void StackchanMotion::TaskTrampoline(void* arg) {
@@ -1042,15 +929,14 @@ Edit `main/boards/m5stack-stackchan/m5stack_stackchan.cc`. Add includes near the
 
 ```cpp
 #include "vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/PY32IOExpander_Class.hpp"
-#include "vendor/m5stack-stackchan-MIT/scservo_uart_adapter.h"
 #include "stackchan_motion.h"
+#include "esp_timer.h"
 ```
 
 Inside the `StackchanBoard` class, add private members:
 
 ```cpp
 m5::PY32IOExpander_Class* py32_ = nullptr;
-stackchan::EspIdfScsUart* scs_uart_ = nullptr;
 stackchan::StackchanMotion* motion_ = nullptr;
 ```
 
@@ -1058,21 +944,31 @@ In the constructor, after `InitializeI2c()`, add:
 
 ```cpp
 void InitializePy32() {
+    // Per Task 1 recon: PY32 may need up to ~1200 ms after power-on
+    // before begin() succeeds (matches m5stack/StackChan factory
+    // hal_io_expander.cpp retry pattern).
     py32_ = new m5::PY32IOExpander_Class(i2c_bus_);
-    if (!py32_->begin()) {
-        ESP_LOGE(TAG, "PY32L020 begin failed");
+    const uint32_t deadline_ms = (esp_timer_get_time() / 1000) + 1200;
+    while ((esp_timer_get_time() / 1000) < deadline_ms) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        if (py32_->begin()) {
+            ESP_LOGI(TAG, "PY32 ready");
+            return;
+        }
+        ESP_LOGW(TAG, "PY32 begin retrying...");
     }
+    ESP_LOGE(TAG, "PY32 begin timeout — LED + servo power disabled");
+    delete py32_;
+    py32_ = nullptr;
 }
 
 void InitializeMotion() {
-    scs_uart_ = new stackchan::EspIdfScsUart(
-        STACKCHAN_SCS_UART_PORT,
-        STACKCHAN_SCS_TX_GPIO,
-        STACKCHAN_SCS_RX_GPIO,
-        STACKCHAN_SCS_BAUD);
-    scs_uart_->begin();
-    motion_ = new stackchan::StackchanMotion(*py32_, *scs_uart_);
-    motion_->Start();
+    if (!py32_) {
+        ESP_LOGW(TAG, "skipping motion init — no PY32");
+        return;
+    }
+    motion_ = new stackchan::StackchanMotion(*py32_);
+    motion_->Start();  // brings up VM rail + SCS bus internally
 }
 ```
 
@@ -1238,9 +1134,21 @@ StackchanRgbLed::~StackchanRgbLed() {
 }
 
 bool StackchanRgbLed::Start() {
+    // Per Task 1 recon (hal_io_expander.cpp): WS2812 data line is
+    // PY32 pin 13. Setup must happen before any LED writes.
+    _expander.setDirection(13, true);     // output
+    _expander.setPullMode(13, true);      // pull-up
+    _expander.setDriveMode(13, false);    // push-pull
     _expander.setLedCount(LED_COUNT);
+
+    // Cold-boot guard: factory firmware writes black twice (first
+    // write occasionally drops on power-on).
     SetAll(0, 0, 0);
     _expander.refreshLeds();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    SetAll(0, 0, 0);
+    _expander.refreshLeds();
+
     xTaskCreatePinnedToCore(TaskTrampoline, "stackchan_rgb",
                             3072, this, /*prio*/ 2, &_task, /*core*/ 1);
     return true;

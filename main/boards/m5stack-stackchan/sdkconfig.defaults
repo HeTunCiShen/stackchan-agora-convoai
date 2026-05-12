@@ -1,0 +1,19 @@
+# Stack-chan board-level sdkconfig defaults.
+#
+# Merged into the per-variant .sdkconfig/m5stack-stackchan.sdkconfig by
+# scripts/select_board.py on top of the project-root sdkconfig.defaults
+# and sdkconfig.defaults.esp32s3.
+#
+# Flash size (16MB), partition table, and most other settings are
+# already covered by the root defaults — only Stack-chan-specific
+# additions belong here.
+
+# Device-side AEC must be ON. Without this, Application::aec_mode_
+# stays at kAecOff and the framework never wires the speaker tap to
+# AFE's reference input, so echo from the speaker loops back into ASR
+# and self-interrupts every Agent reply.
+#
+# This board pairs CONFIG_USE_DEVICE_AEC=y with AUDIO_INPUT_REFERENCE
+# = false in config.h to get the software_ref(common) AEC path
+# already validated on esp-vocat.
+CONFIG_USE_DEVICE_AEC=y

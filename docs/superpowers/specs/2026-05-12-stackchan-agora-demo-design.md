@@ -84,10 +84,14 @@ through the **PY32L020** — a small ARM MCU running M5Stack-supplied
 firmware that accepts high-level commands over I2C (e.g., "set LED N
 to colour RGB" / "enable VM rail"). This rules out the standard
 `led_strip` managed component, which expects direct RMT/SPI peripheral
-access for WS2812 bit-banging. The PY32L020 I2C command set is not
-published on the M5Stack docs page and must be reverse-engineered from
-the factory firmware at https://github.com/m5stack/StackChan before
-Step 2c can begin (see "Pre-Step-0 recon" below).
+access for WS2812 bit-banging. The PY32L020 I2C protocol is fully
+implemented in M5Stack's factory firmware at
+https://github.com/m5stack/StackChan as a clean ESP-IDF C++ driver
+(`firmware/main/hal/drivers/PY32IOExpander_Class/`) released under MIT
+license. We **vendor** that source under
+`main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/` and use
+it directly (see "Pre-Step-0 driver review" below and
+[path-selection rationale](2026-05-12-path-selection-rationale.md)).
 
 ### Software layering
 
@@ -99,8 +103,8 @@ Step 2c can begin (see "Pre-Step-0 recon" below).
 |  - overrides GetLed         -> StackchanRgbLed   NEW  |
 |  - overrides GetBacklight   -> CoreS3 PMIC adapter    |
 |  - overrides GetBatteryLevel -> AXP2101 (+INA226 TBD) |
-|  - owns Py32L020Client (I2C @ 0x6F)              NEW  |
-|  - owns StackchanMotion (SCS0009 over UART)      NEW  |
+|  - owns PY32IOExpander_Class (MIT, vendored)     NEW  |
+|  - owns StackchanMotion (uses vendored SCServo)  NEW  |
 +-------------------------------------------------------+
 |  Application (existing, untouched)                    |
 |  - device state machine: idle / listening /           |
@@ -142,27 +146,36 @@ main/boards/m5stack-stackchan/
 ├── m5stack_stackchan.cc        # StackchanBoard class (clone of core-s3
 │                               # + servo/LED/motion additions)
 ├── cores3_audio_codec.{h,cc}   # copy of m5stack-core-s3 version
-├── py32l020_client.{h,cc}      # NEW — I2C client for the base's
-│                               # PY32L020 (LED frames + VM_EN gate)
-├── feetech_scs.{h,cc}          # NEW — SCS0009 protocol over UART
-│                               # (TX=G6 / RX=G7, 1 Mbps)
-├── stackchan_motion.{h,cc}     # NEW — motion sequences; uses
-│                               # py32l020_client to gate VM rail
-└── stackchan_rgb_led.{h,cc}    # NEW — state→colour patterns,
-                                # writes frames via py32l020_client
+├── stackchan_motion.{h,cc}     # NEW — motion sequences (X/Y nods,
+│                               # gaze sway); calls SCServo + PY32 VM_EN
+├── stackchan_rgb_led.{h,cc}    # NEW — state→colour patterns;
+│                               # calls PY32IOExpander_Class.setLedColor
+└── vendor/m5stack-stackchan-MIT/  # MIT-licensed source from
+    ├── LICENSE                    # https://github.com/m5stack/StackChan
+    ├── README.md                  # attribution + upstream URLs
+    ├── PY32IOExpander_Class/      # PY32L020 driver
+    │   ├── PY32IOExpander_Class.hpp
+    │   └── PY32IOExpander_Class.cpp
+    └── SCServo_lib/               # Feetech SCS0009 driver
+        └── src/...
 ```
 
-### Feetech SCS UART driver
+### Feetech SCS UART driver (vendored)
 
 - Servo model: **SCS0009** (per M5Stack docs)
 - UART pins: **TX=GPIO6, RX=GPIO7** (confirmed by M5Stack docs); UART
   port to be chosen at implementation time (UART1 or UART2 — UART0 is
   the console)
-- Baud rate: SCS0009 default is **1 Mbps**; verify against M5Stack's
-  StackChan Arduino library during Pre-Step-0 recon
-- Packet format: `0xFF 0xFF <id> <len> <inst> <params...> <checksum>`
-- Instructions used: WRITE (set goal position), PING (probe at boot),
-  optional READ (position feedback for safety)
+- Driver source is **vendored from M5Stack/StackChan** under
+  `vendor/m5stack-stackchan-MIT/SCServo_lib/` (MIT-licensed).
+  The vendored library covers SCS0009 packet construction,
+  `WritePos` / `Ping` / `ReadPos` instructions, and baud-rate /
+  ID configuration. We do **not** rewrite this from scratch.
+- Local adaptation: wire the library's serial-IO callbacks to ESP-IDF
+  `uart_driver_install` + `uart_write/read_bytes`, replace any
+  M5Stack-specific logger with `ESP_LOG`
+- Baud rate: per the vendored source — verify the constant during
+  Pre-Step-0 driver review
 - Two servos with different IDs share the same UART bus (full-duplex
   TX/RX exposed on the base — no direction-GPIO needed)
 - **Power gating:** before any servo command, the **VM rail** must be
@@ -185,25 +198,30 @@ The voice path **must not** be affected by servo timing. Servo writes
 happen on their own task; if a write fails the state machine logs and
 moves on.
 
-### RGB LED (StackchanRgbLed, 12 × WS2812C via PY32L020)
+### RGB LED (StackchanRgbLed, 12 × WS2812C via vendored PY32L020 driver)
 
 The base's 12 WS2812C LEDs are **not** driven by direct ESP32-S3 GPIO.
 They are driven by the **PY32L020 I2C expander** running M5Stack
-firmware (Critical fact 2 above). `StackchanRgbLed` is an **I2C client
-of the PY32L020**, not a consumer of the `led_strip` managed component.
+firmware (Critical fact 2 above).
 
 Implementation:
 
-- Open I2C transaction → PY32L020 @ 0x6F (or 0x71) → write a command
-  frame encoding `(led_index, R, G, B)` (and likely brightness)
-- The exact frame format is **not on the M5Stack docs page** and must
-  be reverse-engineered from the StackChan Arduino library — see the
-  **Pre-Step-0 recon** subtask in Execution Path
-- Patterns (breathe / pulse / sweep) compose sequences of frames on a
-  dedicated low-priority FreeRTOS task
-- The same PY32L020 is also used by `StackchanMotion` (indirectly) to
-  enable the VM rail before issuing servo commands — both clients
-  share the I2C bus mutex
+- The PY32L020 driver is **vendored** from M5Stack/StackChan as
+  `vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/`. Its public
+  API includes `setLedCount(n)`, `setLedColor(idx, r, g, b)`,
+  `setLedData(buf, len)`, `refreshLeds()`, plus general
+  `digitalWrite` / `analogRead` / `setPwmDuty` for the expander pins
+- `StackchanRgbLed` is a thin C++ wrapper that owns one
+  `PY32IOExpander_Class` instance and exposes
+  `SetState(DeviceState)` → pattern frames composed in a
+  low-priority FreeRTOS task
+- The same `PY32IOExpander_Class` instance is shared with
+  `StackchanMotion` to flip the VM rail via `digitalWrite` (or a
+  dedicated `enableVm()` method, depending on the vendored API). I2C
+  bus access is mutex-guarded
+- Local adaptation: M5Stack's logger calls inside the vendored file
+  are remapped to `ESP_LOG` via a thin shim header so the vendored
+  source itself stays untouched
 
 State → pattern mapping:
 
@@ -241,27 +259,39 @@ separately so it can be migrated to upstream as a tiny PR per
 
 ## Execution path
 
-### Pre-Step-0 — M5Stack StackChan factory firmware recon (~0.5 day)
+### Pre-Step-0 — Vendored-driver review + adapter design (~0.5 day)
 
-Before any hardware-on work, clone https://github.com/m5stack/StackChan
-and answer:
+The PY32L020 and SCS0009 drivers are already implemented (MIT) in the
+M5Stack/StackChan factory firmware. Before any hardware-on work, clone
+https://github.com/m5stack/StackChan and:
 
-1. **PY32L020 I2C protocol** — command frame layout for:
-    a. setting a single WS2812C LED (index, R, G, B)
-    b. setting all 12 LEDs in one transaction (if supported)
-    c. enabling/disabling the VM rail (servo power)
-2. **SCS0009 baud rate** — confirm whether M5Stack uses 1 Mbps or a
-   different default
-3. **PY32L020 firmware initialisation** — is there any I2C handshake
-   required at boot before commands take effect (reset register, mode
-   register, etc.)?
-4. **Si12T 3-zone touch protocol** — register map, even if not used
-   in Range B (helpful for later)
+1. Read `firmware/main/hal/drivers/PY32IOExpander_Class/*` and document
+   in `vendor/m5stack-stackchan-MIT/README.md`:
+    - The exact API used by Stack-chan's LED control
+    - Whether VM_EN is via a `digitalWrite` on a named expander pin or
+      a dedicated method
+    - I2C bus / address requirements + any boot-time `begin()` handshake
+2. Read `firmware/main/hal/drivers/SCServo_lib/*` and document:
+    - SCS0009 default baud rate constant
+    - Serial-IO callback structure (this is what we adapt to ESP-IDF
+      `uart_*` API)
+3. Read `firmware/main/hal/hal_io_expander.cpp` and `hal_servo.cpp` to
+   confirm how M5Stack wires the drivers in their factory firmware —
+   this is the reference behaviour we match
+4. Plan the **logger shim** so the vendored sources compile inside our
+   project without modification (M5Stack's logger → `ESP_LOG`)
+5. **Si12T 3-zone touch protocol** — register map, not used in Range
+   B but worth a quick read for future polish
 
-Output of this subtask: a short markdown note checked in alongside
-this spec at `docs/superpowers/specs/2026-05-12-stackchan-py32l020-protocol.md`
-summarising findings. This unblocks Step 2c (LED) and Step 2b (motion
-power gating).
+**Outputs:**
+
+- `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/README.md`
+  with API summary, attribution, upstream URL
+- Mental model for which thin wrappers we need (`stackchan_rgb_led`,
+  `stackchan_motion`)
+
+Once this is done, Step 1 / Step 2a / Step 2c become small mechanical
+work.
 
 ### Step 0 — Borrowed-shell validation (~0.5 day)
 
@@ -321,17 +351,17 @@ container for all subsequent base-specific additions and gives
 Stack-chan its own OTA channel identity (per
 `docs/custom-board.md` warning).
 
-### Step 2 — Add base peripherals (~4.5 days)
+### Step 2 — Add base peripherals (~2.5 days)
 
 Each substep is verified independently before moving on:
 
 | Substep | Days | Verification |
 | --- | --- | --- |
-| 2a — SCS0009 UART driver | 1.0 | PING both servos at boot; sweep test sequence runs after `Py32L020Client::EnableVm()` |
-| 2b — StackchanMotion + state hookup (+VM_EN) | 1.0 | Cycle states via touch, observe correct motion; verify motion stops cleanly when VM is disabled |
-| 2c — WS2812C LED via PY32L020 I2C | 1.5 | Each state shows correct colour pattern; LED frame round-trip latency under 50 ms |
+| 2a — Vendor SCS0009 lib + UART adapter | 0.3 | `PING` both servos at boot; sweep test runs after VM_EN |
+| 2b — StackchanMotion + state hookup | 1.0 | Cycle states via touch, observe correct motion; motion stops cleanly when VM is disabled |
+| 2c — Vendor PY32IOExpander_Class + state→colour wrapper | 0.3 | Each state shows correct colour pattern; LED refresh latency under 50 ms |
 | 2d — Emote display swap + FT6336U touch | 0.5 | `EmoteDisplay` shows correct emoji per state; LCD short-press toggles chat |
-| 2e — End-to-end smoke test | 0.5 | Full state cycle (touch → listen → speak → idle) with all three feedback channels in sync |
+| 2e — End-to-end smoke test | 0.4 | Full state cycle (touch → listen → speak → idle) with all three feedback channels in sync |
 
 For 2d: switch from CoreS3's `SpiLcdDisplay` to `EmoteDisplay` requires
 adding to `sdkconfig.defaults`:
@@ -380,62 +410,62 @@ checklist runs end-to-end:
 
 ## Open questions / TODO
 
-1. ~~**LED chip is WS2812 — verify.**~~ **RESOLVED** by
-   https://docs.m5stack.com/zh_CN/StackChan: 12 × WS2812C driven via
-   PY32L020 I2C expander. Implementation impact captured in
-   Critical fact 2 and the RGB LED component section.
+1. ~~**LED chip / WS2812 verification.**~~ **RESOLVED** —
+   12 × WS2812C driven via PY32L020. We vendor M5Stack's MIT driver.
 2. ~~**Servo UART port assignment.**~~ **PARTIALLY RESOLVED** —
-   pins are TX=GPIO6 / RX=GPIO7 (M5Stack docs). Choice of ESP32-S3
-   UART instance (UART1 vs UART2) deferred to implementation.
-3. ~~**AXP2101 base rail.**~~ **RESOLVED** — servo power is on the
-   "VM" rail gated by **PY32L020 I2C command**, not an AXP2101 LDO.
-   Specific command pending Pre-Step-0 recon.
-4. **PY32L020 I2C command set** — frame layout for LED writes and
-   VM_EN. **Blocks Step 2c**. Pre-Step-0 recon is dedicated to this.
-5. **SCS0009 baud rate** — assumed 1 Mbps but verify against the
-   M5Stack StackChan Arduino library. Pre-Step-0 recon.
+   pins are TX=GPIO6 / RX=GPIO7. UART instance (UART1 vs UART2)
+   chosen at implementation time.
+3. ~~**AXP2101 base rail.**~~ **RESOLVED** — VM rail is gated by
+   PY32L020, not an AXP2101 LDO. Method (`digitalWrite` vs dedicated
+   API) confirmed during Pre-Step-0 driver review.
+4. ~~**PY32L020 I2C command set.**~~ **RESOLVED** — provided by
+   the vendored MIT driver from M5Stack/StackChan. No reverse
+   engineering required.
+5. ~~**SCS0009 baud rate.**~~ **RESOLVED** — encoded in the
+   vendored SCServo_lib. Read it once during Pre-Step-0.
 6. **Mic channel mapping** in `cores3_audio_codec.cc:67`. Verify
    `MIC1 | MIC2 | MIC3` is correct for Stack-chan's physical mic
-   routing during Step 0 validation. May need to be `MIC2 | MIC3 | MIC4`.
+   routing during Step 0 validation. May need `MIC2 | MIC3 | MIC4`.
 7. **Primary chat trigger** — LCD FT6336U short-press (already in
    m5stack-core-s3) vs Si12T 3-zone touch on the head (more natural
    for a desktop robot but needs a new I2C driver). Default is
    FT6336U for Range B; Si12T deferred to a future polish iteration.
 8. **`dependencies.lock` is `.gitignore`d.** Unusual for ESP-IDF
    projects. Discuss with upstream colleague at migration time
-   (see `docs/upstream-merge-strategy.md`).
+   (see [docs/upstream-merge-strategy.md](../../upstream-merge-strategy.md)).
 
 ## Decision record
 
 | Decision | Choice | Reasoning |
 | --- | --- | --- |
-| Reuse strategy | α — board-level inside framework | Maximises framework reuse (AEC, Sentino, Application, Emote already done) |
+| Path | **α' — board-level in framework + MIT-vendored drivers** from m5stack/StackChan | See [path-selection rationale](2026-05-12-path-selection-rationale.md). Dominates α (saves ~3 days, eliminates PY32L020 risk) and γ (cleaner module boundary). |
 | Agora link | Agora IoT SDK + Sentino | Framework default; user has no preference vs RTSA-Lite |
 | Scope | B — event-demo grade | Shows servos + LED + voice; does not aim to fully replace factory firmware |
 | Step 0 first | Yes — borrowed-shell validation | Lowest-cost hardware-compatibility check before forking |
 | Wi-Fi provisioning | Hotspot SoftAP captive portal | Better UX than BluFi; zero new code; matches user intuition |
 | Mouth-sync | State-machine animation only | Audience cannot distinguish from real sync; saves ~1 day |
-| Servo driver location | Private to `m5stack-stackchan` initially | Promote to `components/` only if a second board adopts SCS |
-| LED control path | Via PY32L020 I2C, not direct ESP32 GPIO | Forced by M5Stack base design (Critical fact 2) — no `led_strip` |
-| Servo power gating | PY32L020 VM_EN I2C command before SCS write | M5Stack base wiring — VM rail is gated, not always-on |
+| PY32L020 driver | Vendor M5Stack's MIT source under `vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/` | Their driver is clean ESP-IDF C++ with the API we need; MIT permits redistribution with copyright preserved |
+| SCS0009 driver | Vendor M5Stack's MIT source under `vendor/m5stack-stackchan-MIT/SCServo_lib/` | Same reasoning; SCS0009 protocol is non-trivial and well-tested in factory firmware |
+| LED control path | Via vendored PY32IOExpander_Class, not direct ESP32 GPIO | Forced by M5Stack base design (Critical fact 2) — no `led_strip` |
+| Servo power gating | PY32L020 VM enable before any SCS write | M5Stack base wiring — VM rail is gated, not always-on |
 | Primary chat trigger | FT6336U LCD short-press (Range B initial) | Reuses m5stack-core-s3's existing `PollTouchpad`; Si12T head-pat deferred |
 
 ## Effort estimate
 
 | Stage | Days |
 | --- | --- |
-| Pre-Step-0 PY32L020 + SCS0009 recon | 0.5 |
+| Pre-Step-0 vendored-driver review + adapter design | 0.5 |
 | Step 0 borrowed-shell validation | 0.5 |
 | Step 1 fork to `m5stack-stackchan` | 0.5 |
-| Step 2a SCS0009 UART driver | 1.0 |
+| Step 2a Vendor SCS0009 lib + UART adapter | 0.3 |
 | Step 2b StackchanMotion (+ VM_EN gating) | 1.0 |
-| Step 2c WS2812C LED via PY32L020 I2C | 1.5 |
+| Step 2c Vendor PY32IOExpander_Class + LED wrapper | 0.3 |
 | Step 2d Emote display + FT6336U touch | 0.5 |
-| Step 2e Integration smoke test | 0.5 |
+| Step 2e Integration smoke test | 0.4 |
 | Step 3 Polish + rehearsal | 1.0 |
-| **Subtotal** | **7.0** |
-| 30% risk buffer | 2.0 |
-| **Total** | **~9 days** |
+| **Subtotal** | **5.0** |
+| 30% risk buffer | 1.0 |
+| **Total** | **~6 days** |
 
 ## References
 

@@ -16,7 +16,7 @@
 **Discipline reminder (per upstream-merge-strategy.md):**
 - All new code lives under `main/boards/m5stack-stackchan/**`
 - `main/Kconfig.projbuild` and `main/CMakeLists.txt` changes go in **isolated commits** with `[needed-for-stackchan]` in the message
-- Do NOT modify `main/application.cc`, `main/audio/**`, `main/agora/**`, `main/protocols/**`, `main/display/**`, or other boards' directories
+- Do NOT modify `main/application.cc`, `main/audio/**`, `main/agora/**`, `main/display/**`, or other boards' directories
 
 ---
 

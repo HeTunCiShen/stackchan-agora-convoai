@@ -120,7 +120,6 @@ disappears.
 - `main/agora/` Agora + Sentino bridge
 - `main/audio/` AEC matrix + codecs + audio service
 - `main/display/emote_display.{h,cc}` + `expression_emote/`
-- `main/protocols/`
 - `main/boards/common/wifi_board.{h,cc}`
 - `main/boards/m5stack-core-s3/` (borrowed-shell start + fork source)
 - `main/Kconfig.projbuild` / `main/CMakeLists.txt` (single-line additions)

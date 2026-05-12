@@ -35,8 +35,7 @@ this matrix:
 | `main/application.cc` | Don't touch | Common state machine — most likely upstream churn |
 | `main/audio/**` | Don't touch | Shared audio service / AEC / codecs |
 | `main/agora/**` | Don't touch | Sentino + Agora bridge |
-| `main/protocols/**` | Don't touch | Shared transports |
-| `main/display/**` | Don't touch | Shared display backends |
+| `main/display/**` | Don't touch | Shared display backends (Emote / LVGL / OLED) |
 | Existing board directories under `main/boards/` | Don't touch | Other people's hardware |
 
 If a change to a "don't touch" file is **unavoidable** (e.g., to expose a

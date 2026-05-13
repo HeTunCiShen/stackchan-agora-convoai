@@ -86,37 +86,69 @@ public:
     }
 };
 
-class Ft6336 : public I2cDevice {
+// Stack-chan local FT6336 driver. Deliberately does NOT inherit from
+// I2cDevice (main/boards/common/i2c_device.cc), because that class wraps
+// every read in ESP_ERROR_CHECK and aborts the firmware on a single
+// I2C timeout. On Stack-chan's heavily-loaded I2C bus (PY32 LED writes,
+// audio codec init at state changes, AXP2101 battery polling, AW9523,
+// AW88298, ES7210, ES8311 all on the same bus) a 100 ms read timeout
+// from a 20 ms touch poll is the most common contention casualty, and
+// aborting on it is too brittle for a real product. Same family as
+// Spec Q#11 (display_weather framework I2C panic).
+//
+// Here we own the I2C device handle directly and treat ESP_ERR_TIMEOUT
+// as "skip this poll, the next one in 20 ms will likely succeed". One
+// or two missed polls per contention burst (30-60 ms of blindness) is
+// imperceptible: a human tap lasts 50-200 ms and gets sampled multiple
+// times before release.
+class Ft6336 {
 public:
     struct TouchPoint_t {
         int num = 0;
         int x = -1;
         int y = -1;
     };
-    
-    Ft6336(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr) {
-        uint8_t chip_id = ReadReg(0xA3);
-        ESP_LOGI(TAG, "Get chip ID: 0x%02X", chip_id);
-        read_buffer_ = new uint8_t[6];
-    }
 
-    ~Ft6336() {
-        delete[] read_buffer_;
+    Ft6336(i2c_master_bus_handle_t i2c_bus, uint8_t addr) {
+        i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = addr,
+            .scl_speed_hz = 400000,
+        };
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(i2c_bus, &dev_cfg, &i2c_dev_));
+
+        // Best-effort chip-ID read. If the bus is already contended at
+        // boot, skip the log line and carry on -- the device is still
+        // operational, we just don't print its ID.
+        uint8_t reg = 0xA3;
+        uint8_t chip_id = 0;
+        esp_err_t ret = i2c_master_transmit_receive(i2c_dev_, &reg, 1,
+                                                    &chip_id, 1, 100);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Get chip ID: 0x%02X", chip_id);
+        } else {
+            ESP_LOGW(TAG, "FT6336 chip-id read skipped (%s)",
+                     esp_err_to_name(ret));
+        }
     }
 
     void UpdateTouchPoint() {
-        ReadRegs(0x02, read_buffer_, 6);
-        tp_.num = read_buffer_[0] & 0x0F;
-        tp_.x = ((read_buffer_[1] & 0x0F) << 8) | read_buffer_[2];
-        tp_.y = ((read_buffer_[3] & 0x0F) << 8) | read_buffer_[4];
+        uint8_t reg = 0x02;
+        uint8_t buf[6];
+        esp_err_t ret = i2c_master_transmit_receive(i2c_dev_, &reg, 1,
+                                                    buf, sizeof(buf), 100);
+        if (ret != ESP_OK) {
+            return;  // bus contended; skip this poll
+        }
+        tp_.num = buf[0] & 0x0F;
+        tp_.x = ((buf[1] & 0x0F) << 8) | buf[2];
+        tp_.y = ((buf[3] & 0x0F) << 8) | buf[4];
     }
 
-    inline const TouchPoint_t& GetTouchPoint() {
-        return tp_;
-    }
+    inline const TouchPoint_t& GetTouchPoint() const { return tp_; }
 
 private:
-    uint8_t* read_buffer_ = nullptr;
+    i2c_master_dev_handle_t i2c_dev_{};
     TouchPoint_t tp_;
 };
 

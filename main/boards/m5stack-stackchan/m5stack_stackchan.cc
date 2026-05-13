@@ -1,6 +1,9 @@
 #include "wifi_board.h"
 #include "cores3_audio_codec.h"
 #include "display/lcd_display.h"
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+#include "display/emote_display.h"
+#endif
 #include "application.h"
 #include "config.h"
 #include "power_save_timer.h"
@@ -158,7 +161,7 @@ private:
     Pmic* pmic_;
     Aw9523* aw9523_;
     Ft6336* ft6336_;
-    LcdDisplay* display_;
+    Display* display_;
     EspVideo* camera_;
     esp_timer_handle_t touchpad_timer_;
     PowerSaveTimer* power_save_timer_;
@@ -367,8 +370,16 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+        // EmoteDisplay renders the LCD as a state-driven emoji face
+        // (idle / listening / speaking / error). Same panel + panel_io
+        // we already set up above; EmoteDisplay manages its own LVGL
+        // surface on top.
+        display_ = new emote::EmoteDisplay(panel, panel_io, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+#else
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+#endif
     }
 
      void InitializeCamera() {

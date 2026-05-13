@@ -31,3 +31,11 @@ CONFIG_USE_DEVICE_AEC=y
 # portal dropdown.
 CONFIG_SENTINO_DEFAULT_AGENT_ID="01f196d9-af4e-4441-bbc5-35d3d8ede652"
 CONFIG_SENTINO_AGENT_OPTIONS_JSON="[{\"id\":\"01f196d9-af4e-4441-bbc5-35d3d8ede652\",\"label\":\"No datastream\"},{\"id\":\"aa588e26-b980-42a2-9d66-da04c162bfcc\",\"label\":\"Agent A\"},{\"id\":\"abb54559-dafd-443a-91ea-c8fc62fad078\",\"label\":\"Agent B\"},{\"id\":\"6cda06c2-ecf3-4437-a355-bdc0eb5c1a82\",\"label\":\"Agent emotion\"}]"
+
+# Render the LCD as an animated emoji face that tracks device state
+# (idle / listening / speaking / error) instead of the framework's
+# generic message log. The board's InitializeIli9342Display() selects
+# emote::EmoteDisplay when this is enabled and falls back to
+# SpiLcdDisplay otherwise.
+CONFIG_USE_EMOTE_MESSAGE_STYLE=y
+CONFIG_FLASH_EXPRESSION_ASSETS=y

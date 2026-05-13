@@ -22,11 +22,13 @@ constexpr uint8_t kInstPing   = 0x01;
 constexpr uint8_t kInstRead   = 0x02;
 constexpr uint8_t kInstWrite  = 0x03;
 
-constexpr uint8_t kRegGoalPositionL    = 42;  // 2 bytes LE; followed by goal-time + goal-speed (6 bytes total)
-constexpr uint8_t kRegPresentPositionL = 56;  // 2 bytes LE, read-only
+constexpr uint8_t kRegGoalPositionL    = 42;  // 2 bytes BE; followed by goal-time + goal-speed (6 bytes total)
+constexpr uint8_t kRegPresentPositionL = 56;  // 2 bytes BE, read-only
 
-constexpr TickType_t kReadTimeout = pdMS_TO_TICKS(20);
-constexpr size_t kRxBufBytes = 256;
+constexpr TickType_t kReadTimeout = pdMS_TO_TICKS(100);
+constexpr size_t kRxBufBytes = 1024;
+constexpr size_t kTxBufBytes = 1024;
+constexpr size_t kMaxSyncSlide = 10;  // bytes of stray prefix to tolerate before FF FF header
 
 }  // namespace
 
@@ -51,7 +53,7 @@ bool FeetechScsBus::Begin(uart_port_t port, int baud,
     cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
     cfg.source_clk = UART_SCLK_DEFAULT;
 
-    esp_err_t err = uart_driver_install(port, kRxBufBytes, /*tx_buf*/0,
+    esp_err_t err = uart_driver_install(port, kRxBufBytes, kTxBufBytes,
                                         /*queue*/0, nullptr, 0);
     if (err != ESP_OK) {
         ESP_LOGE(kTag, "uart_driver_install(%d) failed: %s",
@@ -96,14 +98,18 @@ bool FeetechScsBus::Ping(uint8_t id) {
 bool FeetechScsBus::WritePos(uint8_t id, uint16_t pos,
                              uint16_t time_ms, uint16_t speed) {
     if (!initialized_) return false;
+    // SCSCL 16-bit fields are big-endian (high byte first). See factory
+    // SCS::Host2SCS with End=1 (SCSCL default). Mis-ordering causes the
+    // servo to interpret the bytes as out-of-range positions and slew
+    // to its mechanical limit.
     uint8_t params[7];
     params[0] = kRegGoalPositionL;
-    params[1] = static_cast<uint8_t>(pos & 0xFF);
-    params[2] = static_cast<uint8_t>((pos >> 8) & 0xFF);
-    params[3] = static_cast<uint8_t>(time_ms & 0xFF);
-    params[4] = static_cast<uint8_t>((time_ms >> 8) & 0xFF);
-    params[5] = static_cast<uint8_t>(speed & 0xFF);
-    params[6] = static_cast<uint8_t>((speed >> 8) & 0xFF);
+    params[1] = static_cast<uint8_t>((pos >> 8) & 0xFF);
+    params[2] = static_cast<uint8_t>(pos & 0xFF);
+    params[3] = static_cast<uint8_t>((time_ms >> 8) & 0xFF);
+    params[4] = static_cast<uint8_t>(time_ms & 0xFF);
+    params[5] = static_cast<uint8_t>((speed >> 8) & 0xFF);
+    params[6] = static_cast<uint8_t>(speed & 0xFF);
     if (!SendPacket(id, kInstWrite, params, sizeof(params))) return false;
     if (id == kBroadcastId) return true;  // Broadcast gets no reply.
     uint8_t buf[2];
@@ -117,7 +123,8 @@ int FeetechScsBus::ReadPos(uint8_t id) {
     uint8_t buf[2];
     int n = RecvStatus(id, buf, sizeof(buf));
     if (n != 2) return -1;
-    return static_cast<int>(buf[0]) | (static_cast<int>(buf[1]) << 8);
+    // Big-endian word, same convention as WritePos.
+    return (static_cast<int>(buf[0]) << 8) | static_cast<int>(buf[1]);
 }
 
 uint8_t FeetechScsBus::Checksum(uint8_t id, uint8_t len, uint8_t inst_or_err,
@@ -158,41 +165,60 @@ bool FeetechScsBus::SendPacket(uint8_t id, uint8_t inst,
 
 int FeetechScsBus::RecvStatus(uint8_t expected_id,
                               uint8_t* buf, size_t buf_size) {
-    uint8_t hdr[5];  // FF FF ID LEN ERR
-    int n = uart_read_bytes(port_, hdr, sizeof(hdr), kReadTimeout);
-    if (n != static_cast<int>(sizeof(hdr))) {
-        ESP_LOGD(kTag, "status header timeout (got %d)", n);
+    // Slide-find the FF FF sync header — factory firmware does this to
+    // tolerate echo bytes and bus chatter. Up to kMaxSyncSlide stray
+    // bytes are allowed before the header pair.
+    uint8_t prev = 0;
+    uint8_t cur = 0;
+    int total_read_for_log = 0;
+    for (size_t i = 0; i <= kMaxSyncSlide + 1; ++i) {
+        prev = cur;
+        int n = uart_read_bytes(port_, &cur, 1, kReadTimeout);
+        if (n != 1) {
+            ESP_LOGD(kTag, "sync header timeout (slid %zu bytes)", i);
+            return -1;
+        }
+        ++total_read_for_log;
+        if (prev == kHeader && cur == kHeader) {
+            break;
+        }
+        if (i == kMaxSyncSlide + 1) {
+            ESP_LOGW(kTag, "no FF FF sync within %zu bytes", kMaxSyncSlide + 2);
+            return -1;
+        }
+    }
+
+    // After header: read ID LEN ERR
+    uint8_t triplet[3];
+    int n = uart_read_bytes(port_, triplet, sizeof(triplet), kReadTimeout);
+    if (n != static_cast<int>(sizeof(triplet))) {
+        ESP_LOGD(kTag, "status triplet timeout (got %d)", n);
         return -1;
     }
-    if (hdr[0] != kHeader || hdr[1] != kHeader) {
-        ESP_LOGW(kTag, "bad status header %02x %02x", hdr[0], hdr[1]);
+    const uint8_t id = triplet[0];
+    const uint8_t len = triplet[1];
+    const uint8_t err = triplet[2];
+
+    if (id != expected_id) {
+        ESP_LOGW(kTag, "status id mismatch: got %u want %u", id, expected_id);
         return -1;
     }
-    if (hdr[2] != expected_id) {
-        ESP_LOGW(kTag, "status id mismatch: got %u want %u",
-                 hdr[2], expected_id);
-        return -1;
-    }
-    uint8_t len = hdr[3];
     if (len < 2) {
         ESP_LOGW(kTag, "status len too small: %u", len);
         return -1;
     }
     const size_t param_count = static_cast<size_t>(len) - 2;
     if (param_count > buf_size) {
-        ESP_LOGW(kTag, "status payload (%zu) > buf (%zu)",
-                 param_count, buf_size);
+        ESP_LOGW(kTag, "status payload (%zu) > buf (%zu)", param_count, buf_size);
         return -1;
     }
-    const uint8_t err = hdr[4];
     if (err != 0) {
         ESP_LOGD(kTag, "servo %u err byte = 0x%02x", expected_id, err);
     }
     if (param_count > 0) {
         n = uart_read_bytes(port_, buf, param_count, kReadTimeout);
         if (n != static_cast<int>(param_count)) {
-            ESP_LOGD(kTag, "status params timeout (got %d/%zu)",
-                     n, param_count);
+            ESP_LOGD(kTag, "status params timeout (got %d/%zu)", n, param_count);
             return -1;
         }
     }
@@ -202,13 +228,12 @@ int FeetechScsBus::RecvStatus(uint8_t expected_id,
         ESP_LOGD(kTag, "status chk timeout");
         return -1;
     }
-    const uint8_t expected_chk = Checksum(expected_id, len, err,
-                                          buf, param_count);
+    const uint8_t expected_chk = Checksum(id, len, err, buf, param_count);
     if (chk != expected_chk) {
-        ESP_LOGW(kTag, "status chk mismatch: got %02x want %02x",
-                 chk, expected_chk);
+        ESP_LOGW(kTag, "status chk mismatch: got %02x want %02x", chk, expected_chk);
         return -1;
     }
+    (void)total_read_for_log;
     return static_cast<int>(param_count);
 }
 

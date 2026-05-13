@@ -158,7 +158,7 @@ All from public Feetech / Dynamixel-style protocol spec; not copyrighted.
 **SCS0009 / SCSCL register addresses** (also public):
 
 - `SCSCL_TORQUE_ENABLE = 40` (1 byte)
-- `SCSCL_GOAL_POSITION_L = 42` (2 bytes, little-endian)
+- `SCSCL_GOAL_POSITION_L = 42` (2 bytes, **big-endian** — factory SCS::Host2SCS with End=1, SCSCL default. Initial Task 4 handoff incorrectly claimed little-endian; corrected after Task 6 hardware bring-up.)
 - `SCSCL_GOAL_TIME_L = 44` (2 bytes)
 - `SCSCL_GOAL_SPEED_L = 46` (2 bytes)
 - `SCSCL_PRESENT_POSITION_L = 56` (2 bytes, read-only)

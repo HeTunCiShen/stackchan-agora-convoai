@@ -43,7 +43,7 @@ bool StackchanMotion::Start() {
     expander_.setDirection(STACKCHAN_PY32_VM_EN_PIN, true);
     expander_.setPullMode(STACKCHAN_PY32_VM_EN_PIN, true);
     EnableVm(true);
-    vTaskDelay(pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(500));  // Cold-start servos need ~500 ms before they answer PING.
 
     if (!bus_.Begin(STACKCHAN_SCS_UART_PORT, STACKCHAN_SCS_BAUD,
                     STACKCHAN_SCS_TX_GPIO, STACKCHAN_SCS_RX_GPIO)) {
@@ -51,12 +51,24 @@ bool StackchanMotion::Start() {
         EnableVm(false);
         return false;
     }
+    vTaskDelay(pdMS_TO_TICKS(100));  // Let UART driver settle before any traffic.
 
-    const bool ping_x = bus_.Ping(STACKCHAN_SERVO_ID_X);
-    const bool ping_y = bus_.Ping(STACKCHAN_SERVO_ID_Y);
-    if (!ping_x || !ping_y) {
-        ESP_LOGE(kTag, "servo PING failed (x=%d y=%d) — check wiring / VM rail / IDs",
-                 ping_x, ping_y);
+    // Servos can need ~1 s after VM rail goes high before they answer PING
+    // (observed empirically on Stack-chan K151). Retry for up to ~1 s before
+    // declaring the bus dead.
+    bool alive = false;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        if (bus_.Ping(STACKCHAN_SERVO_ID_X) && bus_.Ping(STACKCHAN_SERVO_ID_Y)) {
+            alive = true;
+            if (attempt > 0) {
+                ESP_LOGI(kTag, "servos answered after %d retry(s)", attempt);
+            }
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (!alive) {
+        ESP_LOGE(kTag, "servo PING failed after retries — check wiring / VM rail / IDs");
         bus_.End();
         EnableVm(false);
         return false;

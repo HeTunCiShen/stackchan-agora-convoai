@@ -17,6 +17,7 @@
 
 #include "PY32IOExpander_Class.hpp"
 #include "stackchan_motion.h"
+#include "stackchan_rgb_led.h"
 
 #define TAG "StackchanBoard"
 
@@ -131,6 +132,7 @@ private:
     PowerSaveTimer* power_save_timer_;
     m5::PY32IOExpander_Class* py32_ = nullptr;
     stackchan::StackchanMotion* motion_ = nullptr;
+    stackchan::StackchanRgbLed* rgb_led_ = nullptr;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -224,6 +226,19 @@ private:
             ESP_LOGW(TAG, "motion Start() failed; servos disabled");
             delete motion_;
             motion_ = nullptr;
+        }
+    }
+
+    void InitializeRgbLed() {
+        if (!py32_) {
+            ESP_LOGW(TAG, "skipping RGB LED init — no PY32");
+            return;
+        }
+        rgb_led_ = new stackchan::StackchanRgbLed(*py32_);
+        if (!rgb_led_->Start()) {
+            ESP_LOGW(TAG, "RGB LED Start() failed; strip disabled");
+            delete rgb_led_;
+            rgb_led_ = nullptr;
         }
     }
 
@@ -378,6 +393,7 @@ public:
         InitializeCamera();
         InitializeFt6336TouchPad();
         InitializeMotion();
+        InitializeRgbLed();
         GetBacklight()->RestoreBrightness();
     }
 

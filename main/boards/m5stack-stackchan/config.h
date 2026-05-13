@@ -84,5 +84,7 @@
 
 // PY32IOExpander pins
 #define STACKCHAN_PY32_VM_EN_PIN 0
+#define STACKCHAN_PY32_RGB_PIN   13
+#define STACKCHAN_RGB_LED_COUNT  12
 
 #endif // _BOARD_CONFIG_H_

@@ -1477,9 +1477,48 @@ If the Agent occasionally responds to its own output (echo loop), tune AEC. Try 
 
 Run a conversation and watch the head. If motion feels too jerky, slow it (`vTaskDelay(pdMS_TO_TICKS(180))` → `pdMS_TO_TICKS(280)` in `TickError`, etc.). If too sluggish, reduce. Adjust amplitudes to fit the room — large motions look good on camera, subtle motions look good in person.
 
-- [ ] **Step 3: LED brightness for ambient room**
+- [ ] **Step 3: LED root-cause — batch-write + dirty-check**
 
-Demo rooms vary from dim to brightly lit. Adjust the `* 0.4f`, `* 0.45f`, `* 0.5f` multipliers in `Render*` functions. If you have time, expose a single `brightness` constant at the top of `stackchan_rgb_led.cc` that scales all patterns.
+Task 7 ships with two tactical mitigations that should be removed here:
+
+  1. `kTickPeriod` is throttled to 100 ms (10 fps) in `stackchan_rgb_led.cc`.
+  2. `Loop()` has an early `continue` for the transitional states
+     (Starting / WifiConfiguring / Connecting / Upgrading / Activating /
+     AudioTesting) — these collide with TLS handshake + audio codec init
+     and panic FT6336's 100 ms `ReadRegs` timeout.
+
+Replace both with a proper batch-write + dirty-check:
+
+  - Use `PY32IOExpander_Class::setLedData(buf, 24)` — single I2C
+    transaction for all 12 RGB565 colours — instead of 12× `setLedColor`.
+    Per-frame I2C drops from 14 transactions (12 writes + refreshLeds'
+    1 read + 1 write) to **3** (1 large write + refreshLeds' read+write).
+  - Cache the previous 24-byte buffer. Compare each frame; skip
+    `setLedData` + `refreshLeds` if unchanged. Static patterns (post-fill
+    listening, error in "off" phase, etc.) then incur **zero** I2C traffic.
+  - With per-frame cost down 4–5×, restore `kTickPeriod` to 33 ms (30 fps).
+  - Remove the transitional-state `continue` block — dirty-check now
+    handles "screen not changing during connecting" generically.
+
+Verify by flashing and triggering a conversation: should panic-free,
+and amber pulse / cyan breathe should run smoothly at 30 fps. Watch the
+serial monitor — no `i2c_master_transmit_receive` timeout errors.
+
+- [ ] **Step 3b: LED visual tuning**
+
+  - **Brightness for ambient room**: adjust the `* 0.4f`, `* 0.45f`,
+    `* 0.5f` multipliers in `Render*` functions, or expose a single
+    `kBrightness` constant at the top of `stackchan_rgb_led.cc`.
+  - **Symmetric fill in `RenderListening`**: hardware lays the 12 LEDs
+    out as two rows of 6 on the left/right sides of the head, but the
+    PY32 index order is not left-then-right. Current
+    `for (i = 0; i < n; ++i) setLedColor(i, ...)` makes one side fill
+    before the other. Map indices into two parallel half-strips and
+    advance both sides in lockstep.
+  - **Listening vs Speaking differentiation**: both currently land on a
+    warm-ish palette (green vs amber) and can look similar in poor
+    lighting. Consider switching Speaking to a sweeping ripple or
+    chase pattern instead of a uniform pulse.
 
 - [ ] **Step 4: Conversation persona tuning**
 

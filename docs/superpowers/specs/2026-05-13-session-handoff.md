@@ -1,4 +1,4 @@
-# Session Handoff Notes — 2026-05-13
+# Session Handoff Notes — 2026-05-13 (Task 8 ready)
 
 > **Next Claude session: read this file first.**
 > Then read `docs/superpowers/specs/2026-05-12-stackchan-agora-demo-design.md`
@@ -7,16 +7,17 @@
 > section at the top), `docs/upstream-merge-strategy.md` (discipline),
 > and `docs/superpowers/plans/2026-05-12-stackchan-agora-demo.md` (plan).
 >
-> The previous handoff was `docs/superpowers/specs/2026-05-12-session-handoff.md`
-> — read for backstory only; this file supersedes it on current state.
+> The previous handoff (`docs/superpowers/specs/2026-05-12-session-handoff.md`
+> and the earlier same-day 2026-05-13 file before this revision) are
+> backstory only; this file supersedes both on current state.
 
 ## Current state at a glance
 
 - **Branch:** `feature/m5stack-stackchan`
-- **Latest commit:** `dc80ba8 fix(stackchan): SCSCL endianness + cold-start retry for first PING`
+- **Latest commit:** `719f101 feat(stackchan): RGB LED state->colour driver via PY32 expander`
 - **Working tree:** clean
 - **Hardware:** M5Stack Stack-chan plugged in at `/dev/cu.usbmodem1101`
-- **Where in plan:** Tasks 4 / 5 / 6 complete. **Task 7 (StackchanRgbLed) is next.**
+- **Where in plan:** Tasks 4 / 5 / 6 / 7 complete. **Task 8 (EmoteDisplay swap) is next.**
 - **What works on hardware (validated on real Stack-chan today):**
   - WiFi via Hotspot captive portal (user has WiFi set up)
   - Sentino conversation creation + Agora RTC join + bidirectional voice
@@ -25,18 +26,21 @@
   - Servo cold-start: typically clears after ~700 ms / 2 retries
   - Head centers cleanly at boot, holds with full torque
   - Idle-state sway visible (slightly jittery — Task 10 polish)
+  - RGB LED state→colour: idle cyan breathe, listening green fill,
+    speaking amber pulse, error red triple-blink, transitional states
+    suspend rendering (see gotcha #6 — this is a tactical patch).
 - **What does not work yet:**
-  - RGB LED (no driver yet — Task 7, your next job)
-  - EmoteDisplay swap (Task 8)
+  - EmoteDisplay swap (Task 8 — your next job)
   - Full integration smoke test (Task 9)
-  - Motion polish — Listening/Speaking sequences exist but are subtle;
-    Idle sway is visible but jittery (50 ms tick collides with 220 ms
-    `time_ms` so each move is preempted before settling). Punt to Task 10.
+  - Motion polish + LED root-cause batch-write — Task 10
+  - LED L/R fill is asymmetric (index ordering); Listening vs Speaking
+    visually similar (both warm-ish). Deferred to Task 10 Step 3b.
 
 ## CRITICAL gotchas — read before writing code
 
 These are non-obvious facts that cost real hardware iterations to discover.
-Internalise them before you touch the servo or PY32 paths.
+Internalise them before you touch any path that talks to PY32, I2C, or
+servos.
 
 ### 1. SCSCL 16-bit fields are BIG-ENDIAN
 
@@ -89,9 +93,8 @@ board-level CMakeLists is at
 - Appends `vendor/m5stack-stackchan-MIT/PY32IOExpander_Class` to
   `INCLUDE_DIRS`
 
-If you need to expose additional vendored headers (e.g., when you start
-referencing PY32IOExpander_Class from `stackchan_rgb_led.cc`), the
-include dir is already there — just `#include "PY32IOExpander_Class.hpp"`.
+If you need to expose additional vendored headers, the include dir is
+already there — just `#include "PY32IOExpander_Class.hpp"`.
 
 ### 5. SCServo_lib is GPL v3 — never vendor it
 
@@ -104,77 +107,103 @@ recorded prominently at the top of
 `docs/superpowers/specs/2026-05-12-path-selection-rationale.md`
 ("Late finding: SCServo_lib rejected (GPL v3 contamination)").
 
+### 6. RGB LED ships with two tactical I2C mitigations — both retire in Task 10
+
+`stackchan_rgb_led.cc` currently has:
+
+- `kTickPeriod = 100 ms` (10 fps). The plan called for 30 fps, but at
+  that rate each frame issues 14 I2C transactions on the shared bus
+  (12× `setLedColor` + `refreshLeds` does 1 read + 1 write). That
+  starved FT6336's 20 ms touch poll and panicked `i2c_device.cc` on
+  its 100 ms ESP_ERROR_CHECK timeout.
+- An early `continue` in `Loop()` for the transitional states
+  (`Starting / WifiConfiguring / Connecting / Upgrading / Activating /
+  AudioTesting`). Without this, the LED still pushed FT6336 over the
+  edge during TLS handshake (~1.8 s in `agora_agent_start`) + audio
+  codec init that runs at conversation start.
+
+Both are explicitly called out in Task 10 Step 3 as "remove and replace
+with proper batch-write + dirty-check using `PY32IOExpander_Class::setLedData`".
+That drops per-frame I2C from 14 → 3 transactions and skips refresh
+entirely on unchanged frames. At that point both mitigations become
+redundant and the strip can return to 30 fps with animation across
+all states.
+
+**Do not increase the LED refresh rate or remove the transitional-state
+guard before Task 10 lands the batch-write.** If you must add new I2C
+consumers in Tasks 8/9, keep them low-rate and synchronous to events,
+not polled.
+
+### 7. FT6336 + framework `i2c_device.cc` has a thin contention margin
+
+`main/boards/common/i2c_device.cc:34` does
+`ESP_ERROR_CHECK(i2c_master_transmit_receive(..., 100))`. That's a
+panic-on-timeout for any I2C read that can't get the bus within 100 ms.
+FT6336 polling is on a 20 ms esp_timer cadence (`PollTouchpad`), so every
+20 ms there's a transaction that **must** complete within 100 ms or the
+firmware aborts.
+
+This is the same family as **Spec Q#11** (framework crash on the
+`display_weather` action). The real fix is a global I2C mutex inside
+`i2c_device.cc`, but that file is upstream-shared and per
+`docs/upstream-merge-strategy.md` we don't modify it. We mitigate
+locally instead (see gotcha #6 and Task 10).
+
+When you add new I2C touchpoints, ask: "could this hold or queue the
+bus for >100 ms while FT6336 is also asking to read?" If yes, throttle
+or event-drive it.
+
 ## Immediate next 3 actions (in order)
 
-### 1. Task 7 — `StackchanRgbLed` (state → 12-LED colour patterns)
+### 1. Task 8 — EmoteDisplay swap + FT6336 touch wiring
 
 Plan reference: `docs/superpowers/plans/2026-05-12-stackchan-agora-demo.md`
-section "Task 7: Step 2c part 2 — StackchanRgbLed (state → colour patterns)"
-starting line 1063.
+section "Task 8: Step 2d — EmoteDisplay swap + FT6336U touch wiring"
+starting line 1321.
 
-Design contract (mirror what we did for `StackchanMotion`):
+Design contract:
 
-- New file `main/boards/m5stack-stackchan/stackchan_rgb_led.{h,cc}`
-- Class `stackchan::StackchanRgbLed`, constructor takes
-  `m5::PY32IOExpander_Class&` like Motion does
-- `Start()` does the **PY32 pin 13 init dance** from
-  `vendor/m5stack-stackchan-MIT/README.md` "RGB init sequence" — that
-  init is **not** part of `InitializePy32()` today; the motion class
-  only configures pin 0 (VM_EN). The LED class owns pin 13 setup +
-  `setLedCount(12)` + the double-clear pattern.
-- Spawn a low-rate FreeRTOS task (5–10 Hz is plenty; LEDs don't need
-  20 Hz) that polls `Application::GetInstance().GetDeviceState()` and
-  paints the 12 LEDs.
-- Simple state → colour map for Range B (refine later):
-  | State | Pattern |
-  | --- | --- |
-  | Idle / Unknown | dim blue breathing |
-  | Connecting | yellow chase |
-  | Listening | solid green |
-  | Speaking | solid yellow + subtle pulse |
-  | WifiConfiguring | white blink |
-  | FatalError | solid red |
-- Per-frame: `for i in 0..11: py32.setLedColor(i, r, g, b)` then
-  `py32.refreshLeds()`. Each refresh is one I2C transaction.
+- Append to `main/boards/m5stack-stackchan/sdkconfig.defaults`:
+  - `CONFIG_USE_EMOTE_MESSAGE_STYLE=y`
+  - `CONFIG_FLASH_EXPRESSION_ASSETS=y`
+- In `main/boards/m5stack-stackchan/m5stack_stackchan.cc`, swap the
+  `SpiLcdDisplay` construction in `InitializeIli9342Display` for the
+  framework's `EmoteDisplay`. Find a reference pattern by grepping
+  `grep -rln "new emote::EmoteDisplay\|new EmoteDisplay" main/boards/`
+  and copy its construction signature.
+- Update the `display_` member type accordingly.
+- `PollTouchpad` already calls `Application::GetInstance().ToggleChatState()`
+  — that part needs no change. Motion and RGB pick up state from
+  `Application::GetInstance().GetDeviceState()` via their own loops,
+  so they don't need explicit notification either.
 
-Wire into `m5stack_stackchan.cc`:
-
-- Add private member `stackchan::StackchanRgbLed* rgb_ = nullptr;`
-- New `InitializeRgbLed()` method (skip if `!py32_`, like `InitializeMotion`)
-- Call from ctor after `InitializeMotion()`
-
-**Do not flash in your first build pass.** Build clean first. LED bugs
-manifest as solid weird colours or all-off, both visually unambiguous,
-so the first flash is the only real test.
-
-### 2. Build verify
+After the sdkconfig edit:
 
 ```bash
-idf.py reconfigure   # because we added new files; see gotcha #3
+idf.py fullclean   # required because sdkconfig.defaults changed
+idf.py reconfigure # picks up the EmoteDisplay sources (gotcha #3)
 idf.py build
 ```
 
-### 3. Hardware test (needs the user — board is at /dev/cu.usbmodem1101)
+### 2. Hand off to user for flash + integration check
 
-```bash
-idf.py -p /dev/cu.usbmodem1101 flash monitor
-```
+Board still at `/dev/cu.usbmodem1101`. User flashes and verifies:
 
-Ask user to observe the 12-LED strip behaviour and report:
-- Boot: brief flash then dim blue breathing (idle)
-- WiFi connecting: yellow chase
-- After connect → idle: dim blue breathing
-- Touch LCD short-press → green
-- Agent speaking → yellow pulse
+- Boot: default emoji face shown on LCD (instead of message log)
+- Short-press LCD → face transitions, LED gradient fills green,
+  head tilts forward
+- Agent speaks → face changes again, LED pulses amber, head nods
+- All three feedback channels (LCD / LED / motion) react together —
+  if one lags the others, the polling cadence in motion/LED is the
+  knob to adjust (don't change the framework's state notification)
+- No I2C panic during connecting (LED transitional-state guard from
+  gotcha #6 should make this happen; if it doesn't, that's a real
+  regression to investigate)
 
-If LEDs are all-off, the most likely cause is the pin 13 init didn't
-take — try the double-clear pattern in vendor README (the first
-`refreshLeds()` after a cold boot is known to sometimes drop).
-
-### 4. (After Task 7 works) commit and update this handoff for Task 8
+### 3. (After Task 8 works) commit and update this handoff for Task 9
 
 Single focused commit, message of the form
-`feat(stackchan): RGB LED state-colour driver via PY32 expander`.
+`feat(stackchan): EmoteDisplay swap; verify touch -> state pipeline`.
 
 ## Build / flash / monitor reference
 
@@ -184,6 +213,9 @@ cd /Users/liangzheng/Desktop/esp32s3-20260523/.worktrees/stackchan-demo
 
 # Only when changing board, NOT every flash. We're already on m5stack-stackchan.
 # python scripts/select_board.py m5stack-stackchan
+
+# After sdkconfig.defaults change (Task 8 will do this):
+idf.py fullclean
 
 # After adding NEW source files (see gotcha #3):
 idf.py reconfigure
@@ -205,11 +237,15 @@ Exit monitor with `Ctrl+]`.
   commits** tagged `[needed-for-stackchan]` (we already used this tag for
   `b4f8ae4 cmake: include optional per-board CMakeLists`)
 - `main/application.cc`, `main/audio/**`, `main/agora/**`,
-  `main/display/**`, other boards' directories — **do not modify**
+  `main/display/**`, `main/boards/common/**`, other boards' directories —
+  **do not modify**. (This includes `main/boards/common/i2c_device.cc`,
+  which is the source of the FT6336 contention panic — mitigate locally,
+  see gotcha #7.)
 
-## Commit chain so far (22 commits since main)
+## Commit chain so far (23 commits since main)
 
 ```
+719f101 feat(stackchan): RGB LED state->colour driver via PY32 expander  (← Task 7)
 dc80ba8 fix(stackchan): SCSCL endianness + cold-start retry for first PING
 50afe08 feat(stackchan): motion state machine driving SCS0009 servos
 3b96324 feat(stackchan): vendor PY32IOExpander_Class from m5stack/StackChan (MIT)
@@ -241,6 +277,10 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 
 - Task 10 motion polish — Idle sway jitter, subtle Listening/Speaking
   motion (user explicitly accepted deferral)
+- Task 10 LED root-cause — batch-write via `setLedData` + dirty-check;
+  remove the transitional-state guard + restore 30 fps animation;
+  fix L/R asymmetric fill in `RenderListening`; strengthen visual
+  difference between Listening (green fill) and Speaking (amber pulse)
 - Task 8 / spec Q#7 Si12T head-touch deferred (FT6336 LCD touch is the
   trigger for Range B)
 - Spec Q#8 `dependencies.lock` gitignored — discuss with upstream
@@ -248,17 +288,21 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 - Spec Q#9 State UI stuck on "listening" (agent_uid_hint=0; cosmetic)
 - Spec Q#10 Audio quality tuning (Task 10)
 - Spec Q#11 Framework I2C-contention crash on `display_weather` action
+  — same family as the LED contention; root fix is a global I2C mutex
+  in `i2c_device.cc` at upstream-merge time, not in this branch
 
 ## What the next session should reply with first
 
 Skip introductions and project context discovery. Open with:
 
-> "Read the 2026-05-13 handoff. Tasks 4–6 are done; SCS driver,
-> PY32 vendor, motion state machine all validated on hardware.
-> Starting Task 7 — `StackchanRgbLed`. I will write the class +
-> board wiring, build-verify, then hand off to you for the flash
-> + visual check."
+> "Read the 2026-05-13 handoff. Tasks 4–7 are done; SCS driver,
+> PY32 vendor, motion state machine, and RGB LED state→colour driver
+> are all validated on hardware. Starting Task 8 — EmoteDisplay swap
+> + FT6336 touch wiring. I will append the sdkconfig defaults, swap
+> `SpiLcdDisplay` for `EmoteDisplay` in the board class, build-verify,
+> then hand off to you for the flash + LCD-face/LED/motion integration
+> check."
 
-Then proceed directly to writing the LED driver. Don't burn cycles
-re-deriving the path-selection rationale or asking which task is
-next — both are pinned above.
+Then proceed directly to Task 8. Don't burn cycles re-deriving the
+path-selection rationale or asking which task is next — both are
+pinned above.

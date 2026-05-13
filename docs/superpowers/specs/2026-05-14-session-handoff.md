@@ -1,4 +1,4 @@
-# Session Handoff Notes — 2026-05-13 (Task 8 ready)
+# Session Handoff Notes — 2026-05-14 (Task 9 ready)
 
 > **Next Claude session: read this file first.**
 > Then read `docs/superpowers/specs/2026-05-12-stackchan-agora-demo-design.md`
@@ -7,17 +7,17 @@
 > section at the top), `docs/upstream-merge-strategy.md` (discipline),
 > and `docs/superpowers/plans/2026-05-12-stackchan-agora-demo.md` (plan).
 >
-> The previous handoff (`docs/superpowers/specs/2026-05-12-session-handoff.md`
-> and the earlier same-day 2026-05-13 file before this revision) are
-> backstory only; this file supersedes both on current state.
+> The previous handoffs (`docs/superpowers/specs/2026-05-12-session-handoff.md`
+> and the 2026-05-13 file under earlier git history of this same path) are
+> backstory only; this file supersedes them on current state.
 
 ## Current state at a glance
 
 - **Branch:** `feature/m5stack-stackchan`
-- **Latest commit:** `b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention`
-- **Working tree:** clean (this file and the plan have edits pending — commit them after reading)
+- **Latest commit:** `0ddf70b feat(stackchan): switch LCD to EmoteDisplay; verify touch -> state`
+- **Working tree:** clean (this file + plan have edits pending — commit after reading)
 - **Hardware:** M5Stack Stack-chan plugged in at `/dev/cu.usbmodem1101`
-- **Where in plan:** Tasks 4 / 5 / 6 / 7 complete. **Task 8 (EmoteDisplay swap) is next.**
+- **Where in plan:** Tasks 4 / 5 / 6 / 7 / 8 complete. **Task 9 (end-to-end smoke test) is next.**
 - **What works on hardware (validated on real Stack-chan):**
   - WiFi via Hotspot captive portal (user has WiFi set up)
   - Sentino conversation creation + Agora RTC join + bidirectional voice
@@ -36,15 +36,21 @@
     several back-and-forth conversation rounds run without rebooting.
     Previous repro path "AudioCodec Set input enable to true →
     FT6336 panic" no longer fires.
+  - LCD now renders an emoji face via `emote::EmoteDisplay` instead of
+    the framework's message log. Default expression shown at boot;
+    state changes propagate but the face stays neutral across idle /
+    listening / speaking — see gotcha #8 below.
 - **What does not work yet:**
-  - EmoteDisplay swap (Task 8 — your next job)
-  - Full integration smoke test (Task 9)
+  - Full integration smoke test (Task 9 — your next job)
   - Motion polish — Task 10
   - State-machine bug: stuck on `listening` even when agent is speaking
     (Spec Q#9). As a side effect `RenderSpeaking` in the LED driver
     probably never actually executes in the live demo; visual
     differentiation between Listening and Speaking is on hold until
     Q#9 is fixed.
+  - Idle vs Listening **emoji face** look identical (framework maps both
+    to "neutral"; see gotcha #8). LED + servo still differentiate. User
+    accepted as-is; Task 10 Step 3c carries the upgrade path.
   - Single-tap chat-toggle is mis-touch prone (user prefers double-tap;
     queued for Task 10 Step 3b).
   - LED L/R fill is sequential (PY32 index ordering, not left-right
@@ -187,59 +193,73 @@ The real fix for Q#11 (and remaining `I2cDevice` brittleness) is a
 global I2C mutex inside `i2c_device.cc`, which lives upstream — out
 of scope for this branch per `docs/upstream-merge-strategy.md`.
 
+### 8. EmoteDisplay emotion is Agent-driven, not state-driven
+
+`Application::OnDeviceStateChanged` (`main/application.cc` ~line 888)
+hard-codes `SetEmotion("neutral")` for every non-error device state
+(idle / connecting / listening / speaking / wifi-configuring all map
+to "neutral"; only FatalError → "sad"). The framework's design is
+that **richer emotion comes from the Agent**, pushed over Sentino /
+Agora datastream as `display_emotion` actions.
+
+We pair this board with the **"No datastream" Sentino agent** (commit
+`0054d95`) to dodge Spec Q#11 — that agent doesn't push display
+actions of any kind, so it also doesn't push emotion. Net result:
+**LCD face stays neutral throughout a normal conversation**. LED and
+servo still differentiate states.
+
+Don't try to "fix" idle vs listening face by patching the framework's
+state-to-emotion map — that's framework code. The supported paths
+(documented in Task 10 Step 3c) are: A/B with the "Agent emotion"
+Sentino agent (re-test Q#11 first), or override `SetEmotion` from the
+board after state changes.
+
 ## Immediate next 3 actions (in order)
 
-### 1. Task 8 — EmoteDisplay swap + FT6336 touch wiring
+### 1. Task 9 — End-to-end smoke test
 
 Plan reference: `docs/superpowers/plans/2026-05-12-stackchan-agora-demo.md`
-section "Task 8: Step 2d — EmoteDisplay swap + FT6336U touch wiring"
-starting line 1321.
+section "Task 9: Step 2e — End-to-end smoke test" starting line ~1408.
 
-Design contract:
+Not a coding task — a structured manual test pass to capture what
+works / what's flaky before Task 10 polish. Steps cover:
 
-- Append to `main/boards/m5stack-stackchan/sdkconfig.defaults`:
-  - `CONFIG_USE_EMOTE_MESSAGE_STYLE=y`
-  - `CONFIG_FLASH_EXPRESSION_ASSETS=y`
-- In `main/boards/m5stack-stackchan/m5stack_stackchan.cc`, swap the
-  `SpiLcdDisplay` construction in `InitializeIli9342Display` for the
-  framework's `EmoteDisplay`. Find a reference pattern by grepping
-  `grep -rln "new emote::EmoteDisplay\|new EmoteDisplay" main/boards/`
-  and copy its construction signature.
-- Update the `display_` member type accordingly.
-- `PollTouchpad` already calls `Application::GetInstance().ToggleChatState()`
-  — that part needs no change. Motion and RGB pick up state from
-  `Application::GetInstance().GetDeviceState()` via their own loops,
-  so they don't need explicit notification either.
+- Cold-boot sequence (LED sweep / LCD face / head centre / WiFi reach)
+- 5-turn conversation cycle (touch → listening, AEC, response, return
+  to listening, cycle)
+- Sustained idle (3+ minutes silent, no panic)
+- Force WiFi outage → graceful error / recovery
+- Manually trigger touch repeatedly to verify the FT6336 graceful-read
+  fix is not eating real taps (gotcha #7)
 
-After the sdkconfig edit:
+Capture observations as bullets — they feed Task 10 polish priorities.
+No commits expected unless a clear regression is found, in which case
+fix-it-first then continue the smoke test.
 
-```bash
-idf.py fullclean   # required because sdkconfig.defaults changed
-idf.py reconfigure # picks up the EmoteDisplay sources (gotcha #3)
-idf.py build
-```
+### 2. Things to specifically watch / probe during Task 9
 
-### 2. Hand off to user for flash + integration check
+- **LCD face**: should stay neutral the whole conversation. If it
+  changes, the chosen Sentino agent is pushing display actions —
+  verify Q#11 still gates that, or you've inadvertently switched
+  agents.
+- **Touch latency**: with Ft6336 graceful-read in place, a single
+  tap should still register reliably. If you find yourself tapping
+  twice to enter conversation, note it — but distinguish from the
+  user's mis-touch concern about single-tap being too sensitive (the
+  double-tap upgrade is Task 10 Step 3b).
+- **Long idle**: leave the device in `listening` state for ≥ 5
+  minutes silent, then try to speak — agent should still respond.
+  Previous repro crashed before, should now hold.
+- **State-channel sync**: LED + servo + LCD should all react within
+  ~300 ms of each other on touch. If one lags >1 s, polling cadence
+  is the knob.
 
-Board still at `/dev/cu.usbmodem1101`. User flashes and verifies:
+### 3. (After Task 9 observations) commit findings + update this handoff for Task 10
 
-- Boot: default emoji face shown on LCD (instead of message log)
-- Short-press LCD → face transitions, LED gradient fills green,
-  head tilts forward
-- (When Spec Q#9 is fixed) Agent speaks → face changes again, LED
-  pulses amber, head nods. Until then the state stays on `listening`
-  and Speaking visuals don't fire — that's a known cosmetic limit,
-  not a Task 8 regression.
-- All three feedback channels (LCD / LED / motion) react together —
-  if one lags the others, the polling cadence in motion/LED is the
-  knob to adjust (don't change the framework's state notification)
-- No I2C panic during connecting (LED settle + Ft6336 graceful read
-  in place; if any FT6336 abort recurs, it's a real regression).
-
-### 3. (After Task 8 works) commit and update this handoff for Task 9
-
-Single focused commit, message of the form
-`feat(stackchan): EmoteDisplay swap; verify touch -> state pipeline`.
+If Task 9 surfaces regressions: fix-and-commit per finding. If it just
+confirms working state, no code commit — but **append the observation
+log to this handoff** (or to the spec design doc) so Task 10 polish
+priorities are evidence-driven.
 
 ## Build / flash / monitor reference
 
@@ -300,13 +320,16 @@ into a developer-facing one-pager.
 | FT6336 touch driver (graceful read) | Started from m5stack-core-s3 inheritance of framework `I2cDevice`, **re-written** as standalone I2C device handle with `ESP_ERR_TIMEOUT`-skip-not-abort semantics | `main/boards/m5stack-stackchan/m5stack_stackchan.cc` `Ft6336` class |
 | AXP2101 PMIC, AW9523 IO expander, FT6336 chip-id probe at boot | Framework / m5stack-core-s3 base, reused | `m5stack_stackchan.cc` `Pmic`, `Aw9523` classes |
 | LCD panel init (ILI9342, SPI, backlight) | M5Stack-CoreS3 inheritance, reused | `m5stack_stackchan.cc` `InitializeIli9342Display` |
+| LCD face rendering (state-driven emoji) | Framework `emote::EmoteDisplay`, reused under `CONFIG_USE_EMOTE_MESSAGE_STYLE`. **Emotion mapping is framework-defined** (all non-error states → "neutral"; agent pushes richer emotion via datastream — see gotcha #8). | `m5stack_stackchan.cc` `InitializeIli9342Display` `#if CONFIG_USE_EMOTE_MESSAGE_STYLE` branch |
 | Camera (DVP / ESP-Video) | M5Stack-CoreS3 inheritance, reused (not yet wired into Range B) | `m5stack_stackchan.cc` `InitializeCamera` |
 | Power-save timer (60 s dim, 300 s shutdown) | Framework `PowerSaveTimer`, reused with stackchan-tuned thresholds | `m5stack_stackchan.cc` `InitializePowerSaveTimer` |
 | Per-board CMakeLists hook (allow vendored `.cpp` glob under `vendor/`) | **New** — minimal optional-include in parent `main/CMakeLists.txt`, isolated commit | `[needed-for-stackchan] cmake: include optional per-board CMakeLists` (commit `b4f8ae4`) |
 
-## Commit chain so far (26 commits since main)
+## Commit chain so far (28 commits since main)
 
 ```
+0ddf70b feat(stackchan): switch LCD to EmoteDisplay; verify touch -> state  (← Task 8)
+e5e1c6f docs: close Task 7 stability work; prep handoff for Task 8
 b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention  (← Task 7 stab)
 eb32efc refactor(stackchan): RGB LED batch-write + dirty-check + transition settle (← Task 7 stab)
 46ad7e9 docs: session handoff update for Task 8
@@ -365,15 +388,16 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 
 Skip introductions and project context discovery. Open with:
 
-> "Read the 2026-05-13 handoff. Tasks 4–7 are done; SCS driver,
+> "Read the 2026-05-14 handoff. Tasks 4–8 are done; SCS driver,
 > PY32 vendor, motion state machine, RGB LED state→colour driver,
-> and the FT6336/LED I2C-contention stability work are all validated
-> on hardware (extended conversation + several minutes idle without
-> panic). Starting Task 8 — EmoteDisplay swap + FT6336 touch wiring.
-> I will append the sdkconfig defaults, swap `SpiLcdDisplay` for
-> `EmoteDisplay` in the board class, build-verify, then hand off to
-> you for the flash + LCD-face/LED/motion integration check."
+> the FT6336/LED I2C-contention stability work, and EmoteDisplay
+> swap are all validated on hardware. Starting Task 9 — end-to-end
+> smoke test. This is a manual test pass, not a code task; I will
+> walk through the cold-boot → 5-turn conversation → sustained idle
+> → WiFi outage steps and report findings as a bullet log. Any
+> regression I'll fix-and-commit before continuing; otherwise I'll
+> append the observation log to this handoff."
 
-Then proceed directly to Task 8. Don't burn cycles re-deriving the
+Then proceed directly to Task 9. Don't burn cycles re-deriving the
 path-selection rationale or asking which task is next — both are
 pinned above.

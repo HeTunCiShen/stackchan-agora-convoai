@@ -1525,6 +1525,30 @@ the contention margin against very long sessions.
     source. Requires locating the GPIO that M5Stack wired the INT
     line to (M5Stack docs or Stack-chan schematic).
 
+- [ ] **Step 3c: LCD emote state mapping**
+
+The framework's `Application::OnDeviceStateChanged` (`main/application.cc`
+~line 888) hard-codes `SetEmotion("neutral")` for every non-error state,
+relying on the **Agent** to push richer emotions via `display_emotion`
+datastream actions. We deliberately use the "No datastream" Sentino
+agent to dodge Spec Q#11, so the face stays neutral throughout idle
+and listening. Three options to break this tie, pick whichever fits
+the demo budget:
+
+  1. **Accept as-is** (current state). LED + servo carry the
+     state-differentiation load.
+  2. **A/B with the "Agent emotion" Sentino agent** (already in the
+     dropdown). Validate Q#11 still triggers on that one before
+     committing; if it does, this path is closed without an upstream
+     framework fix.
+  3. **Board-local state→emotion override**. Subscribe to state
+     changes in the board and call `display_->SetEmotion(...)`
+     after the framework's neutral assignment. Need to grep
+     `main/display/expression_emote.h` for the available emotion
+     strings first. Cleanest long-term path -- doesn't depend on
+     Agent behaviour, and will carry over when stage-2 vector-graphics
+     display replaces `EmoteDisplay`.
+
 - [ ] **Step 4: Conversation persona tuning**
 
 In your Sentino studio agent settings, refine the system prompt for demo-appropriate persona (e.g., "friendly desktop robot, replies in short sentences, never longer than 2 turns of thought aloud"). Trial 3 conversations; iterate until persona feels right.
@@ -1561,7 +1585,7 @@ path written here**); EmoteDisplay face (framework provides);
 PowerSaveTimer (framework provides, base-board reuses).
 
 This grew out of the running borrow-vs-new log we kept in the handoff
-across Tasks 7-9 (see `docs/superpowers/specs/2026-05-13-session-handoff.md`).
+across Tasks 7-9 (see the latest `docs/superpowers/specs/YYYY-MM-DD-session-handoff.md`).
 Treat that log as the raw source -- rewrite into matrix form here.
 
 Keep this in mind across Tasks 8 & 9 as well: when you do something

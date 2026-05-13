@@ -1477,48 +1477,53 @@ If the Agent occasionally responds to its own output (echo loop), tune AEC. Try 
 
 Run a conversation and watch the head. If motion feels too jerky, slow it (`vTaskDelay(pdMS_TO_TICKS(180))` → `pdMS_TO_TICKS(280)` in `TickError`, etc.). If too sluggish, reduce. Adjust amplitudes to fit the room — large motions look good on camera, subtle motions look good in person.
 
-- [ ] **Step 3: LED root-cause — batch-write + dirty-check**
+- [x] **Step 3: ~~LED root-cause — batch-write + dirty-check~~ (done in Task 7 stability work)**
 
-Task 7 ships with two tactical mitigations that should be removed here:
+LED I2C contention root-cause was resolved during Task 7 rather than
+waiting for Task 10. See commits:
 
-  1. `kTickPeriod` is throttled to 100 ms (10 fps) in `stackchan_rgb_led.cc`.
-  2. `Loop()` has an early `continue` for the transitional states
-     (Starting / WifiConfiguring / Connecting / Upgrading / Activating /
-     AudioTesting) — these collide with TLS handshake + audio codec init
-     and panic FT6336's 100 ms `ReadRegs` timeout.
+  - `eb32efc refactor(stackchan): RGB LED batch-write + dirty-check + transition settle`
+  - `b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention`
 
-Replace both with a proper batch-write + dirty-check:
+The Task 7 build ended up shipping:
+  - `setLedData` batch-write (12× `setLedColor` → 1 I2C tx)
+  - Dirty-check via cached `last_buf_` (static frames cost 0 I2C)
+  - 800 ms commit-suppression after every device-state transition
+  - Ft6336 detached from framework `I2cDevice` and treats
+    `ESP_ERR_TIMEOUT` as "skip this poll" instead of `abort()`
 
-  - Use `PY32IOExpander_Class::setLedData(buf, 24)` — single I2C
-    transaction for all 12 RGB565 colours — instead of 12× `setLedColor`.
-    Per-frame I2C drops from 14 transactions (12 writes + refreshLeds'
-    1 read + 1 write) to **3** (1 large write + refreshLeds' read+write).
-  - Cache the previous 24-byte buffer. Compare each frame; skip
-    `setLedData` + `refreshLeds` if unchanged. Static patterns (post-fill
-    listening, error in "off" phase, etc.) then incur **zero** I2C traffic.
-  - With per-frame cost down 4–5×, restore `kTickPeriod` to 33 ms (30 fps).
-  - Remove the transitional-state `continue` block — dirty-check now
-    handles "screen not changing during connecting" generically.
+`kTickPeriod` is still 100 ms (10 fps). Returning it to 33 ms (30 fps)
+is still a viable polish here if visual smoothness matters more than
+the contention margin against very long sessions.
 
-Verify by flashing and triggering a conversation: should panic-free,
-and amber pulse / cyan breathe should run smoothly at 30 fps. Watch the
-serial monitor — no `i2c_master_transmit_receive` timeout errors.
-
-- [ ] **Step 3b: LED visual tuning**
+- [ ] **Step 3b: LED + touch interaction polish**
 
   - **Brightness for ambient room**: adjust the `* 0.4f`, `* 0.45f`,
     `* 0.5f` multipliers in `Render*` functions, or expose a single
     `kBrightness` constant at the top of `stackchan_rgb_led.cc`.
-  - **Symmetric fill in `RenderListening`**: hardware lays the 12 LEDs
-    out as two rows of 6 on the left/right sides of the head, but the
-    PY32 index order is not left-then-right. Current
-    `for (i = 0; i < n; ++i) setLedColor(i, ...)` makes one side fill
-    before the other. Map indices into two parallel half-strips and
-    advance both sides in lockstep.
-  - **Listening vs Speaking differentiation**: both currently land on a
-    warm-ish palette (green vs amber) and can look similar in poor
-    lighting. Consider switching Speaking to a sweeping ripple or
-    chase pattern instead of a uniform pulse.
+  - **Listening vs Speaking differentiation**: both currently land on
+    a warm-ish palette (green vs amber) and can look similar in poor
+    lighting. **Re-evaluate after Spec Q#9 is fixed** — the
+    `StateMachine` is currently stuck on `listening` even while the
+    agent is speaking, so `RenderSpeaking` may never actually be
+    invoked in the live demo. Once Q#9 lands and we can confirm the
+    speaking pattern is running, decide whether colour alone is enough
+    or whether Speaking should switch to a sweeping ripple / chase
+    pattern.
+  - **PollTouchpad: single-tap → double-tap to prevent mis-touch**.
+    Current `PollTouchpad()` toggles chat state on any short tap,
+    which is easy to mis-trigger. Add a tap-counting state machine:
+    record short-tap release time; if a second short-tap arrives
+    within ~400 ms, fire `ToggleChatState()`; otherwise drop. ~10 LOC
+    addition in `PollTouchpad`. Inherits FT6336 graceful-read robustness
+    automatically.
+  - **FT6336 INT-pin event-driven path (optional)**. The chip has an
+    `INT` output that asserts when a touch event occurs; with this
+    wired we can stop polling at 20 ms and only read the touch
+    registers on the interrupt. Cuts steady-state I2C touch traffic
+    to ~0 and removes the last remaining touch-side contention
+    source. Requires locating the GPIO that M5Stack wired the INT
+    line to (M5Stack docs or Stack-chan schematic).
 
 - [ ] **Step 4: Conversation persona tuning**
 
@@ -1530,7 +1535,40 @@ In your Sentino studio agent settings, refine the system prompt for demo-appropr
 - [ ] LED should breathe red as a warning when AXP2101 reports < 15%
 - [ ] Confirm reboot from low-battery shutdown by plugging in USB-C — should boot to idle and re-connect to last WiFi automatically
 
-- [ ] **Step 6: Final commit + tag**
+- [ ] **Step 6: toD capability matrix doc**
+
+Write `docs/stackchan-capability-matrix.md` — a developer-facing
+matrix that **clearly separates** what Stack-chan brings to the table
+vs. what this project newly added or rewrote. The path-selection
+rationale doc has a "borrow vs ignore" table but it's an
+engineering-decision view, not a capability view, and it doesn't list
+what we wrote ourselves.
+
+Columns:
+
+| Capability | Source | Implementation |
+|---|---|---|
+| Capability surface (user-perceived) | Stack-chan hardware / Stack-chan firmware / M5Stack vendored MIT / **this project new** | File path + 1-line note |
+
+Rows should cover at minimum: dual-mic + hardware AEC (Stack-chan
+hardware + reused CoreS3 codec path); 12 RGB LEDs (Stack-chan hardware,
+PY32 driver vendored MIT, **state machine new**); X/Y servo motion
+(Stack-chan hardware, Feetech protocol **MIT clean-room re-written**
+because upstream is GPL v3, motion sequencer **new**); Agora RTC link
+(**all new**); Sentino conversation (**all new**); FT6336 touch
+(Stack-chan hardware, framework provides I2cDevice, **graceful read
+path written here**); EmoteDisplay face (framework provides);
+PowerSaveTimer (framework provides, base-board reuses).
+
+This grew out of the running borrow-vs-new log we kept in the handoff
+across Tasks 7-9 (see `docs/superpowers/specs/2026-05-13-session-handoff.md`).
+Treat that log as the raw source -- rewrite into matrix form here.
+
+Keep this in mind across Tasks 8 & 9 as well: when you do something
+that's a clear "borrow" or "new", append a line to the running log in
+the handoff so this final pass is just a re-format.
+
+- [ ] **Step 7: Final commit + tag**
 
 ```bash
 git add -A

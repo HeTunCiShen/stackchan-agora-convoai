@@ -14,11 +14,11 @@
 ## Current state at a glance
 
 - **Branch:** `feature/m5stack-stackchan`
-- **Latest commit:** `719f101 feat(stackchan): RGB LED state->colour driver via PY32 expander`
-- **Working tree:** clean
+- **Latest commit:** `b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention`
+- **Working tree:** clean (this file and the plan have edits pending — commit them after reading)
 - **Hardware:** M5Stack Stack-chan plugged in at `/dev/cu.usbmodem1101`
 - **Where in plan:** Tasks 4 / 5 / 6 / 7 complete. **Task 8 (EmoteDisplay swap) is next.**
-- **What works on hardware (validated on real Stack-chan today):**
+- **What works on hardware (validated on real Stack-chan):**
   - WiFi via Hotspot captive portal (user has WiFi set up)
   - Sentino conversation creation + Agora RTC join + bidirectional voice
   - PY32IOExpander I2C init + VM rail control
@@ -27,14 +27,29 @@
   - Head centers cleanly at boot, holds with full torque
   - Idle-state sway visible (slightly jittery — Task 10 polish)
   - RGB LED state→colour: idle cyan breathe, listening green fill,
-    speaking amber pulse, error red triple-blink, transitional states
-    suspend rendering (see gotcha #6 — this is a tactical patch).
+    speaking amber pulse, error red triple-blink. Renders via PY32
+    batch-write + dirty-check + 800 ms transition-settle (see gotcha #6).
+  - FT6336 touch poll survives I2C contention without panicking the
+    firmware — `ESP_ERR_TIMEOUT` is treated as "skip this poll" rather
+    than `abort()` (see gotcha #7).
+  - Long-session stability: 3+ minutes idle in listening state and
+    several back-and-forth conversation rounds run without rebooting.
+    Previous repro path "AudioCodec Set input enable to true →
+    FT6336 panic" no longer fires.
 - **What does not work yet:**
   - EmoteDisplay swap (Task 8 — your next job)
   - Full integration smoke test (Task 9)
-  - Motion polish + LED root-cause batch-write — Task 10
-  - LED L/R fill is asymmetric (index ordering); Listening vs Speaking
-    visually similar (both warm-ish). Deferred to Task 10 Step 3b.
+  - Motion polish — Task 10
+  - State-machine bug: stuck on `listening` even when agent is speaking
+    (Spec Q#9). As a side effect `RenderSpeaking` in the LED driver
+    probably never actually executes in the live demo; visual
+    differentiation between Listening and Speaking is on hold until
+    Q#9 is fixed.
+  - Single-tap chat-toggle is mis-touch prone (user prefers double-tap;
+    queued for Task 10 Step 3b).
+  - LED L/R fill is sequential (PY32 index ordering, not left-right
+    symmetric) — user accepted this as "ring fill", not a bug. Removed
+    from Task 10 deferred list.
 
 ## CRITICAL gotchas — read before writing code
 
@@ -107,51 +122,70 @@ recorded prominently at the top of
 `docs/superpowers/specs/2026-05-12-path-selection-rationale.md`
 ("Late finding: SCServo_lib rejected (GPL v3 contamination)").
 
-### 6. RGB LED ships with two tactical I2C mitigations — both retire in Task 10
+### 6. RGB LED contention design — read before touching `stackchan_rgb_led.cc`
 
-`stackchan_rgb_led.cc` currently has:
+The LED driver issues I2C on a shared bus that also carries audio
+codec init, AXP2101 polling, AW9523, AW88298, ES7210, ES8311 and
+PY32 traffic. Without care, sustained LED activity will eventually
+collide with any of these and panic FT6336 (see gotcha #7). The
+current design has three layers that together hold the bus quiet
+enough:
 
-- `kTickPeriod = 100 ms` (10 fps). The plan called for 30 fps, but at
-  that rate each frame issues 14 I2C transactions on the shared bus
-  (12× `setLedColor` + `refreshLeds` does 1 read + 1 write). That
-  starved FT6336's 20 ms touch poll and panicked `i2c_device.cc` on
-  its 100 ms ESP_ERROR_CHECK timeout.
-- An early `continue` in `Loop()` for the transitional states
-  (`Starting / WifiConfiguring / Connecting / Upgrading / Activating /
-  AudioTesting`). Without this, the LED still pushed FT6336 over the
-  edge during TLS handshake (~1.8 s in `agora_agent_start`) + audio
-  codec init that runs at conversation start.
+- **Batch-write** via `PY32IOExpander_Class::setLedData(buf, 24)` —
+  one 25-byte I2C tx instead of 12× `setLedColor` calls. Per dirty
+  frame = 3 I2C tx (1 setLedData + refreshLeds' read + write).
+- **Dirty-check** via cached `last_buf_`. Static frames cost 0 I2C.
+  Listening once the green fill is complete: 0 ops/sec. Idle breathe
+  changes every frame, so still ~30 ops/sec.
+- **800 ms commit-suppression after every state transition**. The
+  framework's transition path (codec init at connecting→listening,
+  TLS handshake disabling cache for crypto, …) bursts I2C for ~150 ms;
+  letting that drain before LED re-enters the bus avoids the most
+  common contention window.
 
-Both are explicitly called out in Task 10 Step 3 as "remove and replace
-with proper batch-write + dirty-check using `PY32IOExpander_Class::setLedData`".
-That drops per-frame I2C from 14 → 3 transactions and skips refresh
-entirely on unchanged frames. At that point both mitigations become
-redundant and the strip can return to 30 fps with animation across
-all states.
+`kTickPeriod` is still 100 ms (10 fps) as a margin. With the above
+three, 30 fps (33 ms) is feasible — Task 10 polish can flip it.
 
-**Do not increase the LED refresh rate or remove the transitional-state
-guard before Task 10 lands the batch-write.** If you must add new I2C
-consumers in Tasks 8/9, keep them low-rate and synchronous to events,
-not polled.
+**Rules of thumb if you change this file:**
 
-### 7. FT6336 + framework `i2c_device.cc` has a thin contention margin
+- Don't bypass `Commit()` — direct `setLedColor()` / `refreshLeds()`
+  calls from a render function will defeat the dirty-check and may
+  also collide mid-render (each commit is meant to be atomic).
+- Don't shorten the settle window without verifying conversation entry
+  on hardware. The 800 ms is empirical — codec init takes ~150 ms
+  observed, plus margin for cache-disabled tails.
+- New animations are fine, but if they update `cur_buf_` every frame
+  (e.g. a sine breathe), keep the rate at 10 fps until profiled.
 
-`main/boards/common/i2c_device.cc:34` does
+### 7. Generic shared-I2C contention rule (FT6336 is fixed; others aren't)
+
+`main/boards/common/i2c_device.cc:34` wraps every read in
 `ESP_ERROR_CHECK(i2c_master_transmit_receive(..., 100))`. That's a
-panic-on-timeout for any I2C read that can't get the bus within 100 ms.
-FT6336 polling is on a 20 ms esp_timer cadence (`PollTouchpad`), so every
-20 ms there's a transaction that **must** complete within 100 ms or the
-firmware aborts.
+panic-on-timeout for any I2C read that can't get the bus within
+100 ms. Stack-chan inherits this through several `I2cDevice`
+subclasses: `Aw9523`, `Axp2101` (via `Pmic`), and (until this branch)
+`Ft6336`.
 
-This is the same family as **Spec Q#11** (framework crash on the
-`display_weather` action). The real fix is a global I2C mutex inside
-`i2c_device.cc`, but that file is upstream-shared and per
-`docs/upstream-merge-strategy.md` we don't modify it. We mitigate
-locally instead (see gotcha #6 and Task 10).
+This branch **detaches `Ft6336` from `I2cDevice`** and treats
+`ESP_ERR_TIMEOUT` as "skip this poll, retry in 20 ms" instead of
+`abort()`. Since FT6336 was the most common contention casualty (high-
+rate poll on shared bus), that resolved the user-visible reboots.
 
-When you add new I2C touchpoints, ask: "could this hold or queue the
-bus for >100 ms while FT6336 is also asking to read?" If yes, throttle
-or event-drive it.
+**The other I2cDevice subclasses still panic-on-timeout.** They are
+write-mostly init-time consumers (not 20 ms-polled), so the panic
+risk is lower — but it's not zero. **Spec Q#11**'s `display_weather`
+panic is the same family, just on a different subclass somewhere in
+the framework's display chain.
+
+When you add new I2C touchpoints, ask: "is this a hot polling path?"
+If yes, use the same standalone pattern as `Ft6336` (own handle via
+`i2c_master_bus_add_device`, manual `i2c_master_transmit_receive`,
+graceful timeout). If it's a one-shot config write, `I2cDevice` is
+acceptable but be aware of the brittleness.
+
+The real fix for Q#11 (and remaining `I2cDevice` brittleness) is a
+global I2C mutex inside `i2c_device.cc`, which lives upstream — out
+of scope for this branch per `docs/upstream-merge-strategy.md`.
 
 ## Immediate next 3 actions (in order)
 
@@ -192,13 +226,15 @@ Board still at `/dev/cu.usbmodem1101`. User flashes and verifies:
 - Boot: default emoji face shown on LCD (instead of message log)
 - Short-press LCD → face transitions, LED gradient fills green,
   head tilts forward
-- Agent speaks → face changes again, LED pulses amber, head nods
+- (When Spec Q#9 is fixed) Agent speaks → face changes again, LED
+  pulses amber, head nods. Until then the state stays on `listening`
+  and Speaking visuals don't fire — that's a known cosmetic limit,
+  not a Task 8 regression.
 - All three feedback channels (LCD / LED / motion) react together —
   if one lags the others, the polling cadence in motion/LED is the
   knob to adjust (don't change the framework's state notification)
-- No I2C panic during connecting (LED transitional-state guard from
-  gotcha #6 should make this happen; if it doesn't, that's a real
-  regression to investigate)
+- No I2C panic during connecting (LED settle + Ft6336 graceful read
+  in place; if any FT6336 abort recurs, it's a real regression).
 
 ### 3. (After Task 8 works) commit and update this handoff for Task 9
 
@@ -242,9 +278,38 @@ Exit monitor with `Ctrl+]`.
   which is the source of the FT6336 contention panic — mitigate locally,
   see gotcha #7.)
 
-## Commit chain so far (23 commits since main)
+## Borrow vs new — running log
+
+A running record of "what came from where" — append to this whenever
+you ship a feature that's a clear borrow (Stack-chan hardware,
+M5Stack vendored MIT, framework reuse) or clear new work
+(written from scratch / re-written / re-architected). Task 10's
+toD capability matrix (Step 6) will be the formal rewrite of this log
+into a developer-facing one-pager.
+
+| Capability | Source | Where |
+|---|---|---|
+| Audio path (dual mic + AEC + speaker, 16 kHz) | Stack-chan hardware (ES7210 + ES8311 + AW88298) + reused M5Stack-CoreS3 codec driver | `main/boards/m5stack-stackchan/cores3_audio_codec.{h,cc}` (verbatim from upstream m5stack-core-s3 base) |
+| Device-side AEC enable | **New** — flipped `CONFIG_USE_DEVICE_AEC=y` for this board via Kconfig isolated commit | `[needed-for-stackchan] kconfig: allow USE_DEVICE_AEC` + `sdkconfig.defaults` |
+| Agora RTC link (RTSA-Lite + Sentino) | **New (project-wide)** — uses the existing Agora IoT SDK static libs, application-layer state machine inherited from project base | `main/agora/`, `main/application.cc` (not stackchan-specific) |
+| Sentino conversation agent | **New** — Sentino default agent overridden to no-datastream variant for Stack-chan demo | `chore(stackchan): override Sentino default agent` (commit `0054d95`) |
+| PY32IOExpander I2C driver | Vendored MIT from `m5stack/StackChan` upstream | `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/` (SPDX preserved verbatim) |
+| Feetech SCS bus protocol | **New** — MIT clean-room re-implementation (upstream `SCServo_lib` rejected for GPL v3 contamination of Agora IoT SDK link) | `main/boards/m5stack-stackchan/feetech_scs.{h,cc}` |
+| Servo motion state machine (idle sway / listening tilt / speaking nod / error shake) | **New** — driven off `Application::GetDeviceState()`, drives X+Y SCS0009 via `FeetechScsBus` | `main/boards/m5stack-stackchan/stackchan_motion.{h,cc}` |
+| 12-LED state→colour patterns | **New** — batch-write + dirty-check on top of vendored PY32 driver | `main/boards/m5stack-stackchan/stackchan_rgb_led.{h,cc}` |
+| FT6336 touch driver (graceful read) | Started from m5stack-core-s3 inheritance of framework `I2cDevice`, **re-written** as standalone I2C device handle with `ESP_ERR_TIMEOUT`-skip-not-abort semantics | `main/boards/m5stack-stackchan/m5stack_stackchan.cc` `Ft6336` class |
+| AXP2101 PMIC, AW9523 IO expander, FT6336 chip-id probe at boot | Framework / m5stack-core-s3 base, reused | `m5stack_stackchan.cc` `Pmic`, `Aw9523` classes |
+| LCD panel init (ILI9342, SPI, backlight) | M5Stack-CoreS3 inheritance, reused | `m5stack_stackchan.cc` `InitializeIli9342Display` |
+| Camera (DVP / ESP-Video) | M5Stack-CoreS3 inheritance, reused (not yet wired into Range B) | `m5stack_stackchan.cc` `InitializeCamera` |
+| Power-save timer (60 s dim, 300 s shutdown) | Framework `PowerSaveTimer`, reused with stackchan-tuned thresholds | `m5stack_stackchan.cc` `InitializePowerSaveTimer` |
+| Per-board CMakeLists hook (allow vendored `.cpp` glob under `vendor/`) | **New** — minimal optional-include in parent `main/CMakeLists.txt`, isolated commit | `[needed-for-stackchan] cmake: include optional per-board CMakeLists` (commit `b4f8ae4`) |
+
+## Commit chain so far (26 commits since main)
 
 ```
+b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention  (← Task 7 stab)
+eb32efc refactor(stackchan): RGB LED batch-write + dirty-check + transition settle (← Task 7 stab)
+46ad7e9 docs: session handoff update for Task 8
 719f101 feat(stackchan): RGB LED state->colour driver via PY32 expander  (← Task 7)
 dc80ba8 fix(stackchan): SCSCL endianness + cold-start retry for first PING
 50afe08 feat(stackchan): motion state machine driving SCS0009 servos
@@ -277,10 +342,13 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 
 - Task 10 motion polish — Idle sway jitter, subtle Listening/Speaking
   motion (user explicitly accepted deferral)
-- Task 10 LED root-cause — batch-write via `setLedData` + dirty-check;
-  remove the transitional-state guard + restore 30 fps animation;
-  fix L/R asymmetric fill in `RenderListening`; strengthen visual
-  difference between Listening (green fill) and Speaking (amber pulse)
+- Task 10 LED visual polish (brightness; Listening vs Speaking
+  differentiation re-evaluated after Q#9 fix) and PollTouchpad
+  double-tap (single tap is mis-touch prone); optional FT6336 INT-pin
+  event-driven path
+- Task 10 toD capability matrix doc (formal rewrite of the
+  borrow-vs-new running log above into a developer-facing one-pager
+  at `docs/stackchan-capability-matrix.md`)
 - Task 8 / spec Q#7 Si12T head-touch deferred (FT6336 LCD touch is the
   trigger for Range B)
 - Spec Q#8 `dependencies.lock` gitignored — discuss with upstream
@@ -288,20 +356,23 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 - Spec Q#9 State UI stuck on "listening" (agent_uid_hint=0; cosmetic)
 - Spec Q#10 Audio quality tuning (Task 10)
 - Spec Q#11 Framework I2C-contention crash on `display_weather` action
-  — same family as the LED contention; root fix is a global I2C mutex
-  in `i2c_device.cc` at upstream-merge time, not in this branch
+  — same family as the FT6336 contention; we fixed FT6336 locally but
+  other I2cDevice subclasses keep the panic-on-timeout behaviour. Root
+  fix is a global I2C mutex in `i2c_device.cc` at upstream-merge time,
+  not in this branch.
 
 ## What the next session should reply with first
 
 Skip introductions and project context discovery. Open with:
 
 > "Read the 2026-05-13 handoff. Tasks 4–7 are done; SCS driver,
-> PY32 vendor, motion state machine, and RGB LED state→colour driver
-> are all validated on hardware. Starting Task 8 — EmoteDisplay swap
-> + FT6336 touch wiring. I will append the sdkconfig defaults, swap
-> `SpiLcdDisplay` for `EmoteDisplay` in the board class, build-verify,
-> then hand off to you for the flash + LCD-face/LED/motion integration
-> check."
+> PY32 vendor, motion state machine, RGB LED state→colour driver,
+> and the FT6336/LED I2C-contention stability work are all validated
+> on hardware (extended conversation + several minutes idle without
+> panic). Starting Task 8 — EmoteDisplay swap + FT6336 touch wiring.
+> I will append the sdkconfig defaults, swap `SpiLcdDisplay` for
+> `EmoteDisplay` in the board class, build-verify, then hand off to
+> you for the flash + LCD-face/LED/motion integration check."
 
 Then proceed directly to Task 8. Don't burn cycles re-deriving the
 path-selection rationale or asking which task is next — both are

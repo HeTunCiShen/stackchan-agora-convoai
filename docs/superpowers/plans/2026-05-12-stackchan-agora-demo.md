@@ -1465,13 +1465,54 @@ Final tuning before the event. Each item is independent — pick what matters fo
 - Possibly modify: LED brightness scaling in `stackchan_rgb_led.cc`
 - Possibly modify: ES7210 channel mask in `cores3_audio_codec.cc` (only if AEC is poor)
 
-- [ ] **Step 1: AEC quality pass**
+- [x] **Step 1: Audio gain pass (mic 36 dB / output 90, applied 2026-05-14)**
 
-If the Agent occasionally responds to its own output (echo loop), tune AEC. Try in order, build+flash after each:
+Initial Task 3 voice validation worked but pickup distance and output
+loudness were both too low — the demo required shouting at the device
+and holding it near the ear. Investigated in commit `00fc720`:
 
-1. In `main/boards/m5stack-stackchan/cores3_audio_codec.cc`, change the mic channel mask from `MIC1 | MIC2 | MIC3` to `MIC2 | MIC3 | MIC4`. The exact correct mask depends on Stack-chan's physical mic wiring (Open Question #6 in the spec).
-2. In `main/boards/m5stack-stackchan/sdkconfig.defaults`, ensure `CONFIG_USE_DEVICE_AEC=y` is set and rebuild with `idf.py fullclean && idf.py build`.
-3. If still echoing, reduce the speaker volume by lowering `output_volume_` default in the audio codec.
+- ES7210 channel-1 mic gain bumped 30 → **36 dB** in
+  `CoreS3AudioCodec` ctor. Takes effect immediately (no NVS).
+- Class-default `output_volume_` bumped 70 → **90** (0..100 scale).
+  AudioCodec base reads NVS `audio/output_volume` first; on a fresh
+  device or after `erase-flash` the new default takes effect, on a
+  previously-provisioned device the stored value still wins. Confirmed
+  on hardware: device was unprovisioned for this key, so new default
+  is live.
+- Added diagnostic `ESP_LOGI` lines in `EnableInput` / `EnableOutput`
+  so applied values appear in the monitor at session start.
+
+**Remaining audio knobs** (not currently pulled; demo-tunable if
+needed):
+
+- `output_volume_` 90 → 95 or 100. Roughly +3 to +6 dB at the DAC
+  digital side. Risk shifts from algorithm-cancellable linear echo
+  (which the hardware AEC + software_ref(common) AEC handle well) to
+  **non-linear chassis-resonance echo** that AEC cannot cover at high
+  SPL. Listen for "agent interrupts itself mid-reply" as the symptom
+  that the line has been crossed.
+- `aw88298_cfg.hw_gain.pa_gain` declared at 1 dB. The struct documents
+  this as "PA amplify coefficient in decibel unit" and the codec
+  driver does `volume -= hw_gain` when computing the DAC register
+  (see `managed_components/.../aw88298.c:187`). Setting it lower
+  could squeeze a bit more loudness out of the same digital target,
+  but the value should match the AW88298's real PA gain on Stack-chan
+  hardware. **Don't touch without measurement** — wrong value
+  produces clipping or under-driven output that's worse than the
+  baseline.
+- `aw88298_cfg.hw_gain.pa_voltage` / `codec_dac_voltage` are
+  declarations of supply voltages used to compute MAX_GAIN
+  (`20 * log(Vpa / Vdac)`); only change if the schematic disagrees
+  with current 5.0 / 3.3 V values.
+- If AEC starts breaking after raising `output_volume_` past 95,
+  try reducing back rather than further tuning AEC -- chassis
+  coupling is a hardware limit, not an algorithm gap.
+
+ES7210 mic channel mask (originally mooted as Step 1) was settled in
+the Task 3 fork: `mic_selected = ES7210_SEL_MIC1` proved to be the
+only channel carrying real signal on Stack-chan; the original
+`MIC1 | MIC2 | MIC3` mask added silent slots that the framework
+mistook for the real mic. See `cores3_audio_codec.cc:67-75` comment.
 
 - [ ] **Step 2: Motion timing tuning**
 

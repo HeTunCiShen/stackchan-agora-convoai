@@ -14,7 +14,7 @@
 ## Current state at a glance
 
 - **Branch:** `feature/m5stack-stackchan`
-- **Latest commit:** `0ddf70b feat(stackchan): switch LCD to EmoteDisplay; verify touch -> state`
+- **Latest commit:** `00fc720 feat(stackchan): bump mic gain to 36 dB and output volume default to 90`
 - **Working tree:** clean (this file + plan have edits pending — commit after reading)
 - **Hardware:** M5Stack Stack-chan plugged in at `/dev/cu.usbmodem1101`
 - **Where in plan:** Tasks 4 / 5 / 6 / 7 / 8 complete. **Task 9 (end-to-end smoke test) is next.**
@@ -313,7 +313,7 @@ into a developer-facing one-pager.
 
 | Capability | Source | Where |
 |---|---|---|
-| Audio path (dual mic + AEC + speaker, 16 kHz) | Stack-chan hardware (ES7210 + ES8311 + AW88298) + reused M5Stack-CoreS3 codec driver | `main/boards/m5stack-stackchan/cores3_audio_codec.{h,cc}` (verbatim from upstream m5stack-core-s3 base) |
+| Audio path (dual mic + AEC + speaker, 16 kHz) | Stack-chan hardware (ES7210 + ES8311 + AW88298) + reused M5Stack-CoreS3 codec driver, **tuned for desktop-distance demo** (mic gain 36 dB, output volume 90) | `main/boards/m5stack-stackchan/cores3_audio_codec.{h,cc}` (forked from m5stack-core-s3; mic mask + gain values diverge from upstream) |
 | Device-side AEC enable | **New** — flipped `CONFIG_USE_DEVICE_AEC=y` for this board via Kconfig isolated commit | `[needed-for-stackchan] kconfig: allow USE_DEVICE_AEC` + `sdkconfig.defaults` |
 | Agora RTC link (RTSA-Lite + Sentino) | **New (project-wide)** — uses the existing Agora IoT SDK static libs, application-layer state machine inherited from project base | `main/agora/`, `main/application.cc` (not stackchan-specific) |
 | Sentino conversation agent | **New** — Sentino default agent overridden to no-datastream variant for Stack-chan demo | `chore(stackchan): override Sentino default agent` (commit `0054d95`) |

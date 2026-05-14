@@ -8,7 +8,6 @@
 #include "config.h"
 #include "power_save_timer.h"
 #include "i2c_device.h"
-#include "axp2101.h"
 
 #include <esp_log.h>
 #include <driver/i2c_master.h>
@@ -24,26 +23,117 @@
 
 #define TAG "StackchanBoard"
 
-class Pmic : public Axp2101 {
+// Stack-chan local AXP2101 driver. Same rationale as Ft6336 below --
+// the framework's I2cDevice::ReadReg wraps the txn in ESP_ERROR_CHECK
+// and aborts the firmware on a single ESP_ERR_TIMEOUT. Under the
+// AgoraESP32S3 datastream agent (commit 3ca911c) the LVGL status-bar
+// battery poll hits Axp2101::GetBatteryLevel while the bus is mid-burst
+// from codec / emote / LED traffic, and after ~30 s of conversation
+// the framework aborts with the trace
+//   I2cDevice::ReadReg -> Axp2101::GetBatteryLevel ->
+//   StackchanBoard::GetBatteryLevel -> LvglDisplay::UpdateStatusBar.
+// The previous "No datastream" agent (0054d95) masked this because
+// there was no datastream-driven render load.
+//
+// We own the I2C device handle directly and treat ESP_ERR_TIMEOUT as
+// "skip this txn, use the last good value". For the read methods we
+// cache last_charge_dir_ and last_battery_level_ so the status bar
+// renders the previous value through a contention window instead of
+// crashing. SetBrightness / PowerOff are write-mostly; on timeout we
+// log and return rather than abort.
+class Pmic {
 public:
-    // Power Init
-    Pmic(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : Axp2101(i2c_bus, addr) {
-        uint8_t data = ReadReg(0x90);
-        data |= 0b10110100;
-        WriteReg(0x90, data);
-        WriteReg(0x99, (0b11110 - 5));
-        WriteReg(0x97, (0b11110 - 2));
-        WriteReg(0x69, 0b00110101);
-        WriteReg(0x30, 0b111111);
-        WriteReg(0x90, 0xBF);
-        WriteReg(0x94, 33 - 5);
-        WriteReg(0x95, 33 - 5);
+    Pmic(i2c_master_bus_handle_t i2c_bus, uint8_t addr) {
+        i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = addr,
+            .scl_speed_hz = 400000,
+        };
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(i2c_bus, &dev_cfg, &i2c_dev_));
+
+        // Power init -- same ladder as the previous I2cDevice-based ctor.
+        // Boot-time only; if the bus is contended this early we surface
+        // it via the log but keep going.
+        uint8_t data = 0;
+        if (ReadRegGraceful(0x90, data) == ESP_OK) {
+            data |= 0b10110100;
+            WriteRegGraceful(0x90, data);
+        }
+        WriteRegGraceful(0x99, (0b11110 - 5));
+        WriteRegGraceful(0x97, (0b11110 - 2));
+        WriteRegGraceful(0x69, 0b00110101);
+        WriteRegGraceful(0x30, 0b111111);
+        WriteRegGraceful(0x90, 0xBF);
+        WriteRegGraceful(0x94, 33 - 5);
+        WriteRegGraceful(0x95, 33 - 5);
+    }
+
+    bool IsCharging() {
+        UpdateChargeDirection();
+        return last_charge_dir_ == 1;
+    }
+
+    bool IsDischarging() {
+        UpdateChargeDirection();
+        return last_charge_dir_ == 2;
+    }
+
+    int GetBatteryLevel() {
+        uint8_t value = 0;
+        if (ReadRegGraceful(0xA4, value) == ESP_OK) {
+            last_battery_level_ = value;
+        }
+        return last_battery_level_;
+    }
+
+    void PowerOff() {
+        uint8_t value = 0;
+        if (ReadRegGraceful(0x10, value) != ESP_OK) {
+            ESP_LOGW(TAG, "PowerOff: read 0x10 skipped, abort shutdown");
+            return;
+        }
+        WriteRegGraceful(0x10, value | 0x01);
     }
 
     void SetBrightness(uint8_t brightness) {
         brightness = ((brightness + 641) >> 5);
-        WriteReg(0x99, brightness);
+        WriteRegGraceful(0x99, brightness);
     }
+
+private:
+    void UpdateChargeDirection() {
+        uint8_t value = 0;
+        if (ReadRegGraceful(0x01, value) == ESP_OK) {
+            last_charge_dir_ = (value & 0b01100000) >> 5;
+        }
+    }
+
+    esp_err_t ReadRegGraceful(uint8_t reg, uint8_t& out_value) {
+        uint8_t buf = 0;
+        esp_err_t ret = i2c_master_transmit_receive(i2c_dev_, &reg, 1,
+                                                     &buf, 1, 100);
+        if (ret == ESP_OK) {
+            out_value = buf;
+        } else {
+            ESP_LOGW(TAG, "AXP2101 ReadReg(0x%02X) skipped (%s)",
+                     reg, esp_err_to_name(ret));
+        }
+        return ret;
+    }
+
+    esp_err_t WriteRegGraceful(uint8_t reg, uint8_t value) {
+        uint8_t buf[2] = {reg, value};
+        esp_err_t ret = i2c_master_transmit(i2c_dev_, buf, sizeof(buf), 100);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "AXP2101 WriteReg(0x%02X, 0x%02X) skipped (%s)",
+                     reg, value, esp_err_to_name(ret));
+        }
+        return ret;
+    }
+
+    i2c_master_dev_handle_t i2c_dev_{};
+    int last_charge_dir_ = 0;     // 0=neither, 1=charging, 2=discharging
+    int last_battery_level_ = 0;
 };
 
 class CustomBacklight : public Backlight {

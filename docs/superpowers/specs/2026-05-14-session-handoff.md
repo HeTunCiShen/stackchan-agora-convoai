@@ -14,10 +14,11 @@
 ## Current state at a glance
 
 - **Branch:** `feature/m5stack-stackchan`
-- **Latest commit:** `00fc720 feat(stackchan): bump mic gain to 36 dB and output volume default to 90`
+- **Latest commit:** `3ca911c feat(stackchan): switch default Sentino agent to AgoraESP32S3 (datastream)`
 - **Working tree:** clean (this file + plan have edits pending — commit after reading)
 - **Hardware:** M5Stack Stack-chan plugged in at `/dev/cu.usbmodem1101`
-- **Where in plan:** Tasks 4 / 5 / 6 / 7 / 8 complete. **Task 9 (end-to-end smoke test) is next.**
+- **Where in plan:** Tasks 4 / 5 / 6 / 7 / 8 + several Task 10 polish items complete.
+  **Task 10 next item: fix AXP2101 panic (see "open work" below) — same family as the FT6336 panic we fixed in `b267d1c`.** Task 9 smoke test was effectively skipped (user judged stability + functional validation through Tasks 7/8/10-polish good enough).
 - **What works on hardware (validated on real Stack-chan):**
   - WiFi via Hotspot captive portal (user has WiFi set up)
   - Sentino conversation creation + Agora RTC join + bidirectional voice
@@ -40,8 +41,32 @@
     the framework's message log. Default expression shown at boot;
     state changes propagate but the face stays neutral across idle /
     listening / speaking — see gotcha #8 below.
+  - **Audio gain tuned** (commit `00fc720`): mic gain 36 dB (was 30),
+    output volume default 90 (was 70). Diagnostic ESP_LOGI lines print
+    the actually-applied values on session start. Pickup at desktop
+    distance is fine; output is acceptable but on the quiet side. Two
+    deferred knobs documented in plan Task 10 Step 1 (volume 90→95/100,
+    AW88298 pa_gain calibration).
+  - **Touch wakes the LCD from PowerSave dim** (commit `4468a35`):
+    `PollTouchpad` calls `WakeUp()` on touch-down before deciding short
+    vs long press. The 300 s OnShutdownRequest path is unchanged — once
+    PMIC powers off, only the physical side button brings it back.
+  - **AgoraESP32S3 datastream emotion drives the LCD face**
+    (commit `3ca911c`): default Sentino agent is now AgoraESP32S3
+    (`e15116ba-...`). The agent pushes `display_emotion` actions with
+    payloads like `{"executor":"display_emotion","parameters":{"emotion_type":"happy"},"priority":7}`.
+    Framework already supports `executor` as `action_type` alias and
+    reads `emotion_type` for the emotion string. Verified on hardware:
+    emotions `happy` and `confused` both reached `SetEmotion` and the
+    emote layer. Q#11 stays safe because
+    `CONFIG_USE_WEATHER_MESSAGE_STYLE` is OFF — see gotcha #8 update.
 - **What does not work yet:**
-  - Full integration smoke test (Task 9 — your next job)
+  - **AXP2101 (PMIC) battery-level read panics under datastream load**
+    — NEW, discovered 2026-05-14 right after the agent switch. See the
+    "Immediate next actions" section. Same I2cDevice panic family as the
+    FT6336 issue we fixed in `b267d1c`; the previous "No datastream" agent
+    masked it because there was no LVGL render load. Fix is well-defined
+    but unimplemented at handoff time.
   - Motion polish — Task 10
   - State-machine bug: stuck on `listening` even when agent is speaking
     (Spec Q#9). Investigated 2026-05-14: root cause is **`kDeviceStateSpeaking`
@@ -206,64 +231,156 @@ to "neutral"; only FatalError → "sad"). The framework's design is
 that **richer emotion comes from the Agent**, pushed over Sentino /
 Agora datastream as `display_emotion` actions.
 
-We pair this board with the **"No datastream" Sentino agent** (commit
-`0054d95`) to dodge Spec Q#11 — that agent doesn't push display
-actions of any kind, so it also doesn't push emotion. Net result:
-**LCD face stays neutral throughout a normal conversation**. LED and
-servo still differentiate states.
+**Current state (2026-05-14):** the default agent is now
+**AgoraESP32S3** (`e15116ba-...`), which actively pushes
+`display_emotion` actions during conversation. Payload protocol:
 
-Don't try to "fix" idle vs listening face by patching the framework's
-state-to-emotion map — that's framework code. The supported paths
-(documented in Task 10 Step 3c) are: A/B with the "Agent emotion"
-Sentino agent (re-test Q#11 first), or override `SetEmotion` from the
-board after state changes.
+```json
+{
+  "type": "command",
+  "actions": [
+    {"executor": "display_emotion",
+     "parameters": {"emotion_type": "happy"},
+     "priority": 7}
+  ]
+}
+```
+
+Framework parses `executor` as an `action_type` alias and reads
+`emotion_type` for the emotion string. Verified emotions seen on
+hardware so far: `happy`, `confused`. **Q#11 stays safe** because
+`CONFIG_USE_WEATHER_MESSAGE_STYLE` is OFF on Stack-chan — the
+ShowWeather path is compiled out, and weather actions silently
+fall through the emotion parser. **Don't enable
+`CONFIG_USE_WEATHER_MESSAGE_STYLE` without revisiting Q#11.**
+
+The original "No datastream" agent (`01f196d9-...`) is still in the
+dropdown as a fallback. If a future agent's emotion string is not in
+the emote asset table, `SetEmotion` is called but the visual doesn't
+change — log line still appears.
+
+### 9. `idf.py fullclean` does NOT delete `sdkconfig` — re-merge after editing board defaults
+
+This branch uses a three-layer sdkconfig merge:
+
+```
+sdkconfig.defaults                     (project-root, ESP32-S3 generic)
+sdkconfig.defaults.esp32s3             (target-specific defaults)
+main/boards/<board>/sdkconfig.defaults (board-specific overrides)
+                ↓ merged by scripts/select_board.py
+sdkconfig                              (project-root, generated, USED BY BUILD)
+```
+
+**Pitfall:** `idf.py fullclean` clears `build/` but leaves the
+generated `sdkconfig` alone. If you edit
+`main/boards/<board>/sdkconfig.defaults` and just run
+`idf.py fullclean && idf.py build`, the active `sdkconfig` still has
+the previous merge result — silently. Real bug we hit on 2026-05-14
+during the agent switch: the new AgoraESP32S3 agent was in
+`main/boards/m5stack-stackchan/sdkconfig.defaults`, build succeeded,
+but the captive portal still showed the old dropdown because the
+binary embedded the stale `CONFIG_SENTINO_AGENT_OPTIONS_JSON`.
+
+**Cure:** after editing any `sdkconfig.defaults` (board or root), run
+```
+python scripts/select_board.py m5stack-stackchan
+```
+before `idf.py build`. That script regenerates `sdkconfig` from
+the three-layer merge and calls `idf.py reconfigure`. Verify with
+```
+grep "SENTINO_DEFAULT_AGENT_ID\|<your-new-symbol>" sdkconfig
+```
+or for paranoid confirmation against the binary:
+```
+strings build/esp32s3-20260523.bin | grep -i <token>
+```
 
 ## Immediate next 3 actions (in order)
 
-### 1. Task 9 — End-to-end smoke test
+### 1. Fix AXP2101 (PMIC) graceful read — same pattern as Ft6336 b267d1c
 
-Plan reference: `docs/superpowers/plans/2026-05-12-stackchan-agora-demo.md`
-section "Task 9: Step 2e — End-to-end smoke test" starting line ~1408.
+**This is the blocking task for stable demo with the AgoraESP32S3 agent.**
 
-Not a coding task — a structured manual test pass to capture what
-works / what's flaky before Task 10 polish. Steps cover:
+Symptom: after switching to AgoraESP32S3 (commit `3ca911c`),
+conversation runs fine for ~30 s, then panics with:
 
-- Cold-boot sequence (LED sweep / LCD face / head centre / WiFi reach)
-- 5-turn conversation cycle (touch → listening, AEC, response, return
-  to listening, cycle)
-- Sustained idle (3+ minutes silent, no panic)
-- Force WiFi outage → graceful error / recovery
-- Manually trigger touch repeatedly to verify the FT6336 graceful-read
-  fix is not eating real taps (gotcha #7)
+```
+ESP_ERROR_CHECK failed: esp_err_t 0x107 (ESP_ERR_TIMEOUT) at I2cDevice::ReadReg
+Backtrace:
+  panic_abort → ... → I2cDevice::ReadReg
+  → Axp2101::GetBatteryLevel
+  → StackchanBoard::GetBatteryLevel
+  → LvglDisplay::UpdateStatusBar
+  → Application::Run
+```
 
-Capture observations as bullets — they feed Task 10 polish priorities.
-No commits expected unless a clear regression is found, in which case
-fix-it-first then continue the smoke test.
+The previous "No datastream" agent masked this because there was no
+LVGL render load adding bus pressure. With datastream-driven emote
+changes, the periodic status-bar battery poll hits a contended bus
+and the framework's `I2cDevice::ReadReg` ESP_ERROR_CHECK aborts.
+Same family as the FT6336 fix (gotcha #7).
 
-### 2. Things to specifically watch / probe during Task 9
+**Fix design** (≈80–100 LOC, est. 30–40 min):
 
-- **LCD face**: should stay neutral the whole conversation. If it
-  changes, the chosen Sentino agent is pushing display actions —
-  verify Q#11 still gates that, or you've inadvertently switched
-  agents.
-- **Touch latency**: with Ft6336 graceful-read in place, a single
-  tap should still register reliably. If you find yourself tapping
-  twice to enter conversation, note it — but distinguish from the
-  user's mis-touch concern about single-tap being too sensitive (the
-  double-tap upgrade is Task 10 Step 3b).
-- **Long idle**: leave the device in `listening` state for ≥ 5
-  minutes silent, then try to speak — agent should still respond.
-  Previous repro crashed before, should now hold.
-- **State-channel sync**: LED + servo + LCD should all react within
-  ~300 ms of each other on touch. If one lags >1 s, polling cadence
-  is the knob.
+- Rewrite the local `Pmic` class in `main/boards/m5stack-stackchan/m5stack_stackchan.cc`
+  as a **standalone** class that does NOT inherit `Axp2101 : I2cDevice`.
+- Own the I2C device handle directly via `i2c_master_bus_add_device`
+  (same idiom as the `Ft6336` rewrite — copy that constructor's
+  pattern).
+- Wrap all reads (`GetBatteryLevel` / `IsCharging` / `IsDischarging`)
+  with `i2c_master_transmit_receive` returning `esp_err_t`; on
+  `ESP_ERR_TIMEOUT` return the cached previous value rather than
+  aborting.
+- `SetBrightness` and `PowerOff` are writes; on timeout, log + skip
+  rather than panic.
+- Preserve the existing PMIC init sequence verbatim (the
+  `WriteReg(0x90, ...)` / `WriteReg(0x99, ...)` ladder in the
+  current constructor) — just route through the new graceful write
+  path.
 
-### 3. (After Task 9 observations) commit findings + update this handoff for Task 10
+Keep `Aw9523` as-is (write-mostly, init-time only — panic risk low).
+Don't touch `main/boards/common/i2c_device.cc` or `axp2101.cc` per
+upstream-merge discipline.
 
-If Task 9 surfaces regressions: fix-and-commit per finding. If it just
-confirms working state, no code commit — but **append the observation
-log to this handoff** (or to the spec design doc) so Task 10 polish
-priorities are evidence-driven.
+After implementing: rebuild (no `fullclean` needed — pure .cc change),
+flash, hold a conversation past the previous crash window (~30 s with
+datastream traffic), confirm no panic. Single focused commit:
+`feat(stackchan): graceful AXP2101 reads to survive shared-I2C contention`.
+
+### 2. Then commit + handoff update for the next stage
+
+If Task 10 polish is functionally done after the AXP2101 fix:
+- LED stability ✓ (Task 7 stab)
+- FT6336 graceful ✓ (`b267d1c`)
+- AXP2101 graceful ✓ (your work)
+- Touch wake ✓ (`4468a35`)
+- Audio gain ✓ (`00fc720`)
+- Agent + datastream ✓ (`3ca911c`)
+
+Remaining Task 10 items (queue for follow-up sessions if time):
+- Step 3b PollTouchpad double-tap (mis-touch protection)
+- Step 5 Battery + recovery checks
+- Step 6 toD capability matrix doc
+- Reset-settings UX feature (designed but unimplemented; 5-second
+  LCD long-press → `EnterWifiConfigMode()` without NVS wipe)
+
+### 3. Smoke-test details to probe (was old Task 9, now optional)
+
+If you want a structured pass before declaring "demo-ready":
+
+- **LCD face**: should now change in response to agent emotion
+  (`happy` / `confused` confirmed so far). Other emotion strings may
+  not exist in the emote asset table — `SetEmotion: <name>` shows in
+  the log but the visual won't change for those. List the unsupported
+  ones, decide whether to add custom assets later.
+- **Touch latency**: with Ft6336 graceful-read in place, single taps
+  should still register reliably — distinguish from the user's known
+  preference to migrate to double-tap.
+- **Long idle**: leave the device in `listening` for ≥ 5 minutes
+  silent, then try to speak — agent should still respond. The
+  AXP2101 fix above is needed for this not to crash.
+- **State-channel sync**: LED + servo + LCD react within ~300 ms of
+  each other on touch. If one lags >1 s, polling cadence is the knob.
 
 ## Build / flash / monitor reference
 
@@ -274,7 +391,9 @@ cd /Users/liangzheng/Desktop/esp32s3-20260523/.worktrees/stackchan-demo
 # Only when changing board, NOT every flash. We're already on m5stack-stackchan.
 # python scripts/select_board.py m5stack-stackchan
 
-# After sdkconfig.defaults change (Task 8 will do this):
+# When editing main/boards/<board>/sdkconfig.defaults (see gotcha #9):
+python scripts/select_board.py m5stack-stackchan   # re-merge into root sdkconfig
+# (idf.py fullclean alone is NOT enough — it does not delete sdkconfig)
 idf.py fullclean
 
 # After adding NEW source files (see gotcha #3):
@@ -316,22 +435,30 @@ into a developer-facing one-pager.
 | Audio path (dual mic + AEC + speaker, 16 kHz) | Stack-chan hardware (ES7210 + ES8311 + AW88298) + reused M5Stack-CoreS3 codec driver, **tuned for desktop-distance demo** (mic gain 36 dB, output volume 90) | `main/boards/m5stack-stackchan/cores3_audio_codec.{h,cc}` (forked from m5stack-core-s3; mic mask + gain values diverge from upstream) |
 | Device-side AEC enable | **New** — flipped `CONFIG_USE_DEVICE_AEC=y` for this board via Kconfig isolated commit | `[needed-for-stackchan] kconfig: allow USE_DEVICE_AEC` + `sdkconfig.defaults` |
 | Agora RTC link (RTSA-Lite + Sentino) | **New (project-wide)** — uses the existing Agora IoT SDK static libs, application-layer state machine inherited from project base | `main/agora/`, `main/application.cc` (not stackchan-specific) |
-| Sentino conversation agent | **New** — Sentino default agent overridden to no-datastream variant for Stack-chan demo | `chore(stackchan): override Sentino default agent` (commit `0054d95`) |
+| Sentino conversation agent | **New** — default agent for Stack-chan is now AgoraESP32S3 (`e15116ba-...`), an agent that **pushes `display_emotion` datastream actions** for live face changes during conversation. Previous "No datastream" agent (`01f196d9-...`) kept in dropdown as fallback. | commit `3ca911c` (AgoraESP32S3 default) supersedes `0054d95` (no-datastream default) |
+| Sentino datastream → LCD emotion routing | Framework reuse — `application.cc:1297-1374` parses `display_emotion` action, calls `display->SetEmotion(name)` → `emote_set_anim_emoji`. **No board-level code; supports `executor` alias and `emotion_type` field already.** | `main/application.cc` (framework), no Stack-chan addition |
 | PY32IOExpander I2C driver | Vendored MIT from `m5stack/StackChan` upstream | `main/boards/m5stack-stackchan/vendor/m5stack-stackchan-MIT/PY32IOExpander_Class/` (SPDX preserved verbatim) |
 | Feetech SCS bus protocol | **New** — MIT clean-room re-implementation (upstream `SCServo_lib` rejected for GPL v3 contamination of Agora IoT SDK link) | `main/boards/m5stack-stackchan/feetech_scs.{h,cc}` |
 | Servo motion state machine (idle sway / listening tilt / speaking nod / error shake) | **New** — driven off `Application::GetDeviceState()`, drives X+Y SCS0009 via `FeetechScsBus` | `main/boards/m5stack-stackchan/stackchan_motion.{h,cc}` |
 | 12-LED state→colour patterns | **New** — batch-write + dirty-check on top of vendored PY32 driver | `main/boards/m5stack-stackchan/stackchan_rgb_led.{h,cc}` |
 | FT6336 touch driver (graceful read) | Started from m5stack-core-s3 inheritance of framework `I2cDevice`, **re-written** as standalone I2C device handle with `ESP_ERR_TIMEOUT`-skip-not-abort semantics | `main/boards/m5stack-stackchan/m5stack_stackchan.cc` `Ft6336` class |
-| AXP2101 PMIC, AW9523 IO expander, FT6336 chip-id probe at boot | Framework / m5stack-core-s3 base, reused | `m5stack_stackchan.cc` `Pmic`, `Aw9523` classes |
+| AXP2101 PMIC | Framework / m5stack-core-s3 base, **currently reused as Pmic : Axp2101 : I2cDevice — known panic risk** under datastream load (see "Immediate next 3 actions" #1). Should be rewritten to standalone graceful-read pattern, mirroring the `Ft6336` fix. | `m5stack_stackchan.cc` `Pmic` class |
+| AW9523 IO expander | Framework / m5stack-core-s3 base, reused. Write-mostly at boot — low panic risk. | `m5stack_stackchan.cc` `Aw9523` class |
 | LCD panel init (ILI9342, SPI, backlight) | M5Stack-CoreS3 inheritance, reused | `m5stack_stackchan.cc` `InitializeIli9342Display` |
 | LCD face rendering (state-driven emoji) | Framework `emote::EmoteDisplay`, reused under `CONFIG_USE_EMOTE_MESSAGE_STYLE`. **Emotion mapping is framework-defined** (all non-error states → "neutral"; agent pushes richer emotion via datastream — see gotcha #8). | `m5stack_stackchan.cc` `InitializeIli9342Display` `#if CONFIG_USE_EMOTE_MESSAGE_STYLE` branch |
 | Camera (DVP / ESP-Video) | M5Stack-CoreS3 inheritance, reused (not yet wired into Range B) | `m5stack_stackchan.cc` `InitializeCamera` |
 | Power-save timer (60 s dim, 300 s shutdown) | Framework `PowerSaveTimer`, reused with stackchan-tuned thresholds | `m5stack_stackchan.cc` `InitializePowerSaveTimer` |
 | Per-board CMakeLists hook (allow vendored `.cpp` glob under `vendor/`) | **New** — minimal optional-include in parent `main/CMakeLists.txt`, isolated commit | `[needed-for-stackchan] cmake: include optional per-board CMakeLists` (commit `b4f8ae4`) |
 
-## Commit chain so far (28 commits since main)
+## Commit chain so far (33 commits since main)
 
 ```
+3ca911c feat(stackchan): switch default Sentino agent to AgoraESP32S3 (datastream)  (← Task 10)
+6dd6c81 docs: record audio-gain pass (Task 10 Step 1) + future tuning knobs
+00fc720 feat(stackchan): bump mic gain to 36 dB and output volume default to 90  (← Task 10)
+5b623f4 docs: Q#9 redefined -- Speaking is dead code in Agora ConvoAI path
+4468a35 feat(stackchan): wake LCD from PowerSave dim on any touch  (← Task 10)
+b256043 docs: close Task 8; queue emote state-mapping for Task 10
 0ddf70b feat(stackchan): switch LCD to EmoteDisplay; verify touch -> state  (← Task 8)
 e5e1c6f docs: close Task 7 stability work; prep handoff for Task 8
 b267d1c feat(stackchan): graceful FT6336 reads to survive shared-I2C contention  (← Task 7 stab)
@@ -398,15 +525,14 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
 
 Skip introductions and project context discovery. Open with:
 
-> "Read the 2026-05-14 handoff. Tasks 4–8 are done; SCS driver,
-> PY32 vendor, motion state machine, RGB LED state→colour driver,
-> the FT6336/LED I2C-contention stability work, and EmoteDisplay
-> swap are all validated on hardware. Starting Task 9 — end-to-end
-> smoke test. This is a manual test pass, not a code task; I will
-> walk through the cold-boot → 5-turn conversation → sustained idle
-> → WiFi outage steps and report findings as a bullet log. Any
-> regression I'll fix-and-commit before continuing; otherwise I'll
-> append the observation log to this handoff."
+> "Read the 2026-05-14 handoff. Tasks 4–8 + several Task 10 polish
+> items are done. AgoraESP32S3 datastream emotion is wired up and
+> verified on hardware (commit `3ca911c`). Immediate blocker: AXP2101
+> panic during datastream conversation — same I2cDevice family as
+> the FT6336 issue we fixed in `b267d1c`. I will rewrite the local
+> `Pmic` class to standalone graceful-read pattern (constructor + ~5
+> methods, ~80–100 LOC), rebuild (no fullclean needed for .cc-only),
+> hand off to you for flash + extended conversation hold test."
 
 Then proceed directly to Task 9. Don't burn cycles re-deriving the
 path-selection rationale or asking which task is next — both are

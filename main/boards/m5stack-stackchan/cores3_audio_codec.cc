@@ -14,7 +14,15 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
-    input_gain_ = 30;
+    // Stack-chan tuning (2026-05-14): demo pickup-distance test on real
+    // hardware found 30 dB mic gain + 70 default output volume required
+    // shouting and ear-close listening to converse. Bumped mic gain by
+    // ~6 dB and default output by 20 points. The default output_volume_
+    // value is only honoured when NVS has no "audio/output_volume" key
+    // (i.e. fresh flash or after erase-flash) -- on previously-provisioned
+    // devices, AudioCodec::Start() reads the stored value instead.
+    input_gain_ = 36;
+    output_volume_ = 90;
 
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
 
@@ -211,6 +219,7 @@ void CoreS3AudioCodec::EnableInput(bool enable) {
         }
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
+        ESP_LOGI(TAG, "Mic gain applied: %.1f dB", input_gain_);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
     }
@@ -232,6 +241,7 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+        ESP_LOGI(TAG, "Output volume applied: %d / 100 (NVS-overridable; class default = 90)", output_volume_);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }

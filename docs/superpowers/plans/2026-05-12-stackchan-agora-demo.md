@@ -1501,15 +1501,13 @@ the contention margin against very long sessions.
   - **Brightness for ambient room**: adjust the `* 0.4f`, `* 0.45f`,
     `* 0.5f` multipliers in `Render*` functions, or expose a single
     `kBrightness` constant at the top of `stackchan_rgb_led.cc`.
-  - **Listening vs Speaking differentiation**: both currently land on
-    a warm-ish palette (green vs amber) and can look similar in poor
-    lighting. **Re-evaluate after Spec Q#9 is fixed** — the
-    `StateMachine` is currently stuck on `listening` even while the
-    agent is speaking, so `RenderSpeaking` may never actually be
-    invoked in the live demo. Once Q#9 lands and we can confirm the
-    speaking pattern is running, decide whether colour alone is enough
-    or whether Speaking should switch to a sweeping ripple / chase
-    pattern.
+  - **Listening vs Speaking differentiation** is **blocked on Q#9**.
+    Investigated 2026-05-14: `kDeviceStateSpeaking` is dead code in
+    the Agora ConvoAI framework path (no `SetDeviceState` call sites
+    in `main/`). `RenderSpeaking`, `TickSpeaking`, and the Speaking
+    arm of `OnDeviceStateChanged` are unreachable on this hardware.
+    Reopen once Q#9 has a framework-level fix path; until then,
+    don't bother tuning Speaking visuals -- they will never display.
   - **PollTouchpad: single-tap → double-tap to prevent mis-touch**.
     Current `PollTouchpad()` toggles chat state on any short tap,
     which is easy to mis-trigger. Add a tap-counting state machine:
@@ -1552,6 +1550,31 @@ the demo budget:
 - [ ] **Step 4: Conversation persona tuning**
 
 In your Sentino studio agent settings, refine the system prompt for demo-appropriate persona (e.g., "friendly desktop robot, replies in short sentences, never longer than 2 turns of thought aloud"). Trial 3 conversations; iterate until persona feels right.
+
+- [ ] **Step 4b: Touch-to-wake-from-dim**
+
+When the device sits idle for 60 s, `PowerSaveTimer::OnEnterSleepMode`
+dims the LCD to brightness 10. Expected UX: tap the screen → backlight
+restores. Observed: tapping during the dimmed window does **not** wake
+the screen — it stays at brightness 10 even after `PollTouchpad` fires
+`Application::ToggleChatState()`.
+
+Root cause hypothesis: `PollTouchpad` doesn't directly call
+`power_save_timer_->WakeUp()`, so `OnExitSleepMode` never fires.
+Framework `SetPowerSaveLevel` wakes the timer only on certain
+power-level transitions, and entering listening from a dim-idle state
+may not cross the threshold the framework cares about.
+
+Minimal fix: at the **top** of `PollTouchpad` (before the
+short-press / long-press decision), call
+`power_save_timer_->WakeUp()` unconditionally on any detected touch
+event. Wakes the dim regardless of what `ToggleChatState` does next.
+~3 LOC.
+
+Note: the 300 s `OnShutdownRequest` path calls `pmic_->PowerOff()` —
+once that fires, the device is genuinely off and only the physical
+side-button can power it back on. That's expected behaviour; the
+fix above only addresses the 60 s ≤ idle < 300 s dim window.
 
 - [ ] **Step 5: Battery + recovery checks**
 

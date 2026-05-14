@@ -44,10 +44,14 @@
   - Full integration smoke test (Task 9 — your next job)
   - Motion polish — Task 10
   - State-machine bug: stuck on `listening` even when agent is speaking
-    (Spec Q#9). As a side effect `RenderSpeaking` in the LED driver
-    probably never actually executes in the live demo; visual
-    differentiation between Listening and Speaking is on hold until
-    Q#9 is fixed.
+    (Spec Q#9). Investigated 2026-05-14: root cause is **`kDeviceStateSpeaking`
+    is dead code in the Agora ConvoAI path** -- no code in `main/` ever
+    calls `SetDeviceState(kDeviceStateSpeaking)`. Inherited from the
+    older xiaozhi WebSocket protocol. Out of scope for this branch
+    (needs a framework PR adding remote-audio-VAD or equivalent
+    signal source in `main/audio/` or `main/agora/`). `RenderSpeaking`,
+    `TickSpeaking`, and the Speaking branch of `OnDeviceStateChanged`
+    are all currently unreachable on this hardware path.
   - Idle vs Listening **emoji face** look identical (framework maps both
     to "neutral"; see gotcha #8). LED + servo still differentiate. User
     accepted as-is; Task 10 Step 3c carries the upgrade path.
@@ -376,7 +380,13 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
   trigger for Range B)
 - Spec Q#8 `dependencies.lock` gitignored — discuss with upstream
   colleague at migration time
-- Spec Q#9 State UI stuck on "listening" (agent_uid_hint=0; cosmetic)
+- Spec Q#9 State UI stuck on "listening" — re-investigated 2026-05-14;
+  actual cause is `kDeviceStateSpeaking` is **dead code** in the Agora
+  ConvoAI framework path (no `SetDeviceState(kDeviceStateSpeaking)`
+  call anywhere in `main/`). Original `agent_uid_hint=0` hypothesis
+  superseded. Fix requires a framework PR adding a remote-audio
+  activity signal in `main/audio/` or `main/agora/`. Deferred from
+  this branch. See updated spec design doc §"Open question #9".
 - Spec Q#10 Audio quality tuning (Task 10)
 - Spec Q#11 Framework I2C-contention crash on `display_weather` action
   — same family as the FT6336 contention; we fixed FT6336 locally but

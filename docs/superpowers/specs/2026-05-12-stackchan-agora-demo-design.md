@@ -437,14 +437,36 @@ checklist runs end-to-end:
    projects. Discuss with upstream colleague at migration time
    (see [docs/upstream-merge-strategy.md](../../upstream-merge-strategy.md)).
 9. **State UI never transitions to "speaking".** Observed during
-   Task 3 voice validation: conversation works (Agent replies
-   audibly, AEC works), but `Application` state stays on
-   `listening` throughout. Likely cause: Sentino response carries
-   `agent_uid_hint=0`, so the framework cannot bind remote audio
-   (UID e.g. 10541) to "Agent is speaking" state. Cosmetic for
-   Range B (audio loop is functional). Investigate during Task 10
-   or a follow-up; may need Sentino-side fix to populate
-   `agent_rtc_uid` in the conversation create response.
+   Task 3 voice validation and re-investigated during Task 10 (2026-05-14):
+   conversation works (Agent replies audibly, AEC works), but
+   `Application` state stays on `listening` throughout.
+
+   **Original hypothesis (now superseded)**: `agent_uid_hint=0` from
+   Sentino prevents binding remote audio to the Speaking state.
+
+   **Actual root cause**: `kDeviceStateSpeaking` is **dead code in
+   the framework's Agora ConvoAI path**. `grep -r "SetDeviceState.*Speaking" main/`
+   returns zero matches — no path anywhere in `main/` ever triggers
+   the Speaking state. Only `OnDeviceStateChanged`'s switch case at
+   `application.cc:908` handles it. The Speaking state was inherited
+   from the older half-duplex xiaozhi WebSocket protocol where the
+   server sent an explicit "I'm speaking now" message; the new
+   full-duplex Agora audio bridge has no equivalent signal at the
+   `Application` layer. No board-level workaround is possible
+   without:
+     - a hook in `main/audio/` or `main/agora/` that fires
+       `SetDeviceState(kDeviceStateSpeaking)` when remote audio
+       frames arrive (and back to Listening when silent — implies a
+       simple VAD), or
+     - Sentino-side `display_emotion`/datastream signaling (currently
+       intentionally disabled per Q#11 mitigation).
+
+   **Status**: defer to a dedicated framework PR / upstream
+   coordination. Not in this branch's scope per
+   `docs/upstream-merge-strategy.md`. Cosmetic for Range B (audio
+   loop is functional; LED + servo state animations both still work
+   for Listening; Speaking-specific animations are written but never
+   execute).
 11. **Framework crash on `display_weather` datastream action.**
     Reproducible by asking the Agent about the weather. Stack trace
     ends in `I2cDevice::ReadRegs` (Ft6336 touch poll), root cause is

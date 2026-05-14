@@ -281,14 +281,22 @@ private:
         static bool was_touched = false;
         static int64_t touch_start_time = 0;
         const int64_t TOUCH_THRESHOLD_MS = 500;  // 触摸时长阈值，超过500ms视为长按
-        
+
         ft6336_->UpdateTouchPoint();
         auto& touch_point = ft6336_->GetTouchPoint();
-        
+
         // 检测触摸开始
         if (touch_point.num > 0 && !was_touched) {
             was_touched = true;
             touch_start_time = esp_timer_get_time() / 1000; // 转换为毫秒
+            // Wake the screen on any touch, whether it ends up as a short
+            // or long press. PowerSaveTimer dims the LCD via SetBrightness(10)
+            // 60 s into idle; without this WakeUp(), OnExitSleepMode never
+            // fires for a touch and the screen stays dim even after
+            // ToggleChatState runs.
+            if (power_save_timer_) {
+                power_save_timer_->WakeUp();
+            }
         } 
         // 检测触摸释放
         else if (touch_point.num == 0 && was_touched) {

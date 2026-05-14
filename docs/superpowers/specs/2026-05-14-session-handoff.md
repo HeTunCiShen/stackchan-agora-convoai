@@ -58,15 +58,22 @@
     Framework already supports `executor` as `action_type` alias and
     reads `emotion_type` for the emotion string. Verified on hardware:
     emotions `happy` and `confused` both reached `SetEmotion` and the
-    emote layer. Q#11 stays safe because
-    `CONFIG_USE_WEATHER_MESSAGE_STYLE` is OFF — see gotcha #8 update.
+    emote layer. **Weather rendering is ALSO live** -- a follow-up
+    investigation (see gotcha #8 update) found that
+    `CONFIG_USE_WEATHER_MESSAGE_STYLE` was assumed OFF in earlier notes
+    but is actually `=y` in the active sdkconfig (Kconfig default `y`,
+    never explicitly disabled in any layer of sdkconfig.defaults). The
+    `display_weather` action now reaches `LcdDisplay::ShowWeather` and
+    paints a meteocons PNG + notification text. **Q#11 is therefore
+    NOT compiled-out**; the absence of a panic so far is most likely
+    because the AXP2101 graceful-read fix (commit `8a2f344`) covers the
+    common backtrace site. Long-soak validation pending.
 - **What does not work yet:**
-  - **AXP2101 (PMIC) battery-level read panics under datastream load**
-    — NEW, discovered 2026-05-14 right after the agent switch. See the
-    "Immediate next actions" section. Same I2cDevice panic family as the
-    FT6336 issue we fixed in `b267d1c`; the previous "No datastream" agent
-    masked it because there was no LVGL render load. Fix is well-defined
-    but unimplemented at handoff time.
+  - ~~AXP2101 (PMIC) battery-level read panics under datastream load~~
+    **Fixed in `8a2f344` (2026-05-14 evening).** Local `Pmic` class
+    rewritten to the standalone graceful-read pattern, mirroring the
+    `Ft6336` rewrite in `b267d1c`. Short conversation + weather query
+    no longer panics; extended hold test (>=60s) pending.
   - Motion polish — Task 10
   - State-machine bug: stuck on `listening` even when agent is speaking
     (Spec Q#9). Investigated 2026-05-14: root cause is **`kDeviceStateSpeaking`
@@ -248,11 +255,25 @@ Agora datastream as `display_emotion` actions.
 
 Framework parses `executor` as an `action_type` alias and reads
 `emotion_type` for the emotion string. Verified emotions seen on
-hardware so far: `happy`, `confused`. **Q#11 stays safe** because
-`CONFIG_USE_WEATHER_MESSAGE_STYLE` is OFF on Stack-chan — the
-ShowWeather path is compiled out, and weather actions silently
-fall through the emotion parser. **Don't enable
-`CONFIG_USE_WEATHER_MESSAGE_STYLE` without revisiting Q#11.**
+hardware so far: `happy`, `confused`.
+
+**Weather rendering correction (2026-05-14 update):** earlier handoff
+text claimed `CONFIG_USE_WEATHER_MESSAGE_STYLE` was OFF on Stack-chan
+and that the `ShowWeather` path was compiled out. That claim is wrong.
+The board-level `main/boards/m5stack-stackchan/sdkconfig.defaults`
+contains a *comment* saying weather is disabled, but no actual
+`CONFIG_USE_WEATHER_MESSAGE_STYLE=n` line in any of the three sdkconfig
+defaults layers. `main/Kconfig.projbuild:689` declares `default y`,
+so the merged sdkconfig ends up with `=y`. The `display_weather` action
+is reaching `LcdDisplay::ShowWeather` (`main/display/lcd_display.cc:26`),
+loading a PNG from `main/assets/weather/meteocons/` and rendering on
+LCD. **Q#11 is therefore NOT silently safe** -- the panic backtrace
+sites it shares with the FT6336 family are exposed to whatever bus
+contention `ShowWeather` adds. The AXP2101 graceful-read fix
+(`8a2f344`) almost certainly removed the common abort path; whether
+any *other* I2cDevice subclass still panics under weather load needs
+a focused long-soak test (ask "今天天气" repeatedly during a >=60s
+conversation).
 
 The original "No datastream" agent (`01f196d9-...`) is still in the
 dropdown as a fallback. If a future agent's emotion string is not in
@@ -297,55 +318,29 @@ strings build/esp32s3-20260523.bin | grep -i <token>
 
 ## Immediate next 3 actions (in order)
 
-### 1. Fix AXP2101 (PMIC) graceful read — same pattern as Ft6336 b267d1c
+### 1. ✅ DONE — AXP2101 graceful read (commit `8a2f344`)
 
-**This is the blocking task for stable demo with the AgoraESP32S3 agent.**
+The original task description is preserved in git history; the fix
+landed as designed (standalone `Pmic`, owns handle, graceful txn
+helpers, last-good cache for polled reads, init ladder routed through
+graceful path). `Aw9523` left alone per the original plan.
 
-Symptom: after switching to AgoraESP32S3 (commit `3ca911c`),
-conversation runs fine for ~30 s, then panics with:
+Short hardware test (brief conversation + one weather query) showed no
+panic and confirmed graceful logs were quiet. **Outstanding follow-up:
+extended hold test (>=60s conversation + idle minutes + repeated
+weather queries)** -- see "Smoke-test details" below. This is now the
+single most important hardware check for this branch.
 
-```
-ESP_ERROR_CHECK failed: esp_err_t 0x107 (ESP_ERR_TIMEOUT) at I2cDevice::ReadReg
-Backtrace:
-  panic_abort → ... → I2cDevice::ReadReg
-  → Axp2101::GetBatteryLevel
-  → StackchanBoard::GetBatteryLevel
-  → LvglDisplay::UpdateStatusBar
-  → Application::Run
-```
-
-The previous "No datastream" agent masked this because there was no
-LVGL render load adding bus pressure. With datastream-driven emote
-changes, the periodic status-bar battery poll hits a contended bus
-and the framework's `I2cDevice::ReadReg` ESP_ERROR_CHECK aborts.
-Same family as the FT6336 fix (gotcha #7).
-
-**Fix design** (≈80–100 LOC, est. 30–40 min):
-
-- Rewrite the local `Pmic` class in `main/boards/m5stack-stackchan/m5stack_stackchan.cc`
-  as a **standalone** class that does NOT inherit `Axp2101 : I2cDevice`.
-- Own the I2C device handle directly via `i2c_master_bus_add_device`
-  (same idiom as the `Ft6336` rewrite — copy that constructor's
-  pattern).
-- Wrap all reads (`GetBatteryLevel` / `IsCharging` / `IsDischarging`)
-  with `i2c_master_transmit_receive` returning `esp_err_t`; on
-  `ESP_ERR_TIMEOUT` return the cached previous value rather than
-  aborting.
-- `SetBrightness` and `PowerOff` are writes; on timeout, log + skip
-  rather than panic.
-- Preserve the existing PMIC init sequence verbatim (the
-  `WriteReg(0x90, ...)` / `WriteReg(0x99, ...)` ladder in the
-  current constructor) — just route through the new graceful write
-  path.
-
-Keep `Aw9523` as-is (write-mostly, init-time only — panic risk low).
-Don't touch `main/boards/common/i2c_device.cc` or `axp2101.cc` per
-upstream-merge discipline.
-
-After implementing: rebuild (no `fullclean` needed — pure .cc change),
-flash, hold a conversation past the previous crash window (~30 s with
-datastream traffic), confirm no panic. Single focused commit:
-`feat(stackchan): graceful AXP2101 reads to survive shared-I2C contention`.
+While verifying the fix we also discovered that the assumed
+"`CONFIG_USE_WEATHER_MESSAGE_STYLE` is OFF" guard for Q#11 was never
+actually applied -- the value is `=y` in the merged sdkconfig because
+`main/Kconfig.projbuild:689` defaults to `y` and no sdkconfig.defaults
+layer sets it explicitly. Earlier handoff text claiming Q#11 was
+"compiled out" was therefore incorrect; the path is live and the
+absence of crashes during basic testing is almost certainly because
+the AXP2101 graceful-read change covers the same backtrace site.
+Long-soak test required to confirm no *other* I2cDevice subclass
+panics on weather actions.
 
 ### 2. Then commit + handoff update for the next stage
 
@@ -442,7 +437,7 @@ into a developer-facing one-pager.
 | Servo motion state machine (idle sway / listening tilt / speaking nod / error shake) | **New** — driven off `Application::GetDeviceState()`, drives X+Y SCS0009 via `FeetechScsBus` | `main/boards/m5stack-stackchan/stackchan_motion.{h,cc}` |
 | 12-LED state→colour patterns | **New** — batch-write + dirty-check on top of vendored PY32 driver | `main/boards/m5stack-stackchan/stackchan_rgb_led.{h,cc}` |
 | FT6336 touch driver (graceful read) | Started from m5stack-core-s3 inheritance of framework `I2cDevice`, **re-written** as standalone I2C device handle with `ESP_ERR_TIMEOUT`-skip-not-abort semantics | `main/boards/m5stack-stackchan/m5stack_stackchan.cc` `Ft6336` class |
-| AXP2101 PMIC | Framework / m5stack-core-s3 base, **currently reused as Pmic : Axp2101 : I2cDevice — known panic risk** under datastream load (see "Immediate next 3 actions" #1). Should be rewritten to standalone graceful-read pattern, mirroring the `Ft6336` fix. | `m5stack_stackchan.cc` `Pmic` class |
+| AXP2101 PMIC | Started from framework `Axp2101 : I2cDevice` inheritance, **re-written** (commit `8a2f344`) as standalone class owning its `i2c_master_dev_handle_t` with `ESP_ERR_TIMEOUT`-skip-not-abort reads and last-good cache for polled values. Mirrors the `Ft6336` fix. | `m5stack_stackchan.cc` `Pmic` class |
 | AW9523 IO expander | Framework / m5stack-core-s3 base, reused. Write-mostly at boot — low panic risk. | `m5stack_stackchan.cc` `Aw9523` class |
 | LCD panel init (ILI9342, SPI, backlight) | M5Stack-CoreS3 inheritance, reused | `m5stack_stackchan.cc` `InitializeIli9342Display` |
 | LCD face rendering (state-driven emoji) | Framework `emote::EmoteDisplay`, reused under `CONFIG_USE_EMOTE_MESSAGE_STYLE`. **Emotion mapping is framework-defined** (all non-error states → "neutral"; agent pushes richer emotion via datastream — see gotcha #8). | `m5stack_stackchan.cc` `InitializeIli9342Display` `#if CONFIG_USE_EMOTE_MESSAGE_STYLE` branch |
@@ -450,9 +445,10 @@ into a developer-facing one-pager.
 | Power-save timer (60 s dim, 300 s shutdown) | Framework `PowerSaveTimer`, reused with stackchan-tuned thresholds | `m5stack_stackchan.cc` `InitializePowerSaveTimer` |
 | Per-board CMakeLists hook (allow vendored `.cpp` glob under `vendor/`) | **New** — minimal optional-include in parent `main/CMakeLists.txt`, isolated commit | `[needed-for-stackchan] cmake: include optional per-board CMakeLists` (commit `b4f8ae4`) |
 
-## Commit chain so far (33 commits since main)
+## Commit chain so far (34 commits since main)
 
 ```
+8a2f344 feat(stackchan): graceful AXP2101 reads to survive shared-I2C contention  (← Task 10)
 3ca911c feat(stackchan): switch default Sentino agent to AgoraESP32S3 (datastream)  (← Task 10)
 6dd6c81 docs: record audio-gain pass (Task 10 Step 1) + future tuning knobs
 00fc720 feat(stackchan): bump mic gain to 36 dB and output volume default to 90  (← Task 10)
@@ -516,24 +512,30 @@ aa5ed85 docs: add Stack-chan demo design + upstream merge strategy
   this branch. See updated spec design doc §"Open question #9".
 - Spec Q#10 Audio quality tuning (Task 10)
 - Spec Q#11 Framework I2C-contention crash on `display_weather` action
-  — same family as the FT6336 contention; we fixed FT6336 locally but
-  other I2cDevice subclasses keep the panic-on-timeout behaviour. Root
-  fix is a global I2C mutex in `i2c_device.cc` at upstream-merge time,
-  not in this branch.
+  — same family as the FT6336 contention; we fixed FT6336 locally
+  (`b267d1c`) and AXP2101 locally (`8a2f344`). **Status update
+  2026-05-14:** `CONFIG_USE_WEATHER_MESSAGE_STYLE` is actually `=y`
+  (Kconfig default; earlier handoff incorrectly claimed it was OFF),
+  so weather rendering is live. Short hardware test asking for weather
+  did not panic, but a focused long-soak test is required before
+  declaring Q#11 mitigated. `Aw9523` and any remaining I2cDevice
+  subclasses still keep panic-on-timeout behaviour; root fix is a
+  global I2C mutex in `i2c_device.cc` at upstream-merge time.
 
 ## What the next session should reply with first
 
 Skip introductions and project context discovery. Open with:
 
 > "Read the 2026-05-14 handoff. Tasks 4–8 + several Task 10 polish
-> items are done. AgoraESP32S3 datastream emotion is wired up and
-> verified on hardware (commit `3ca911c`). Immediate blocker: AXP2101
-> panic during datastream conversation — same I2cDevice family as
-> the FT6336 issue we fixed in `b267d1c`. I will rewrite the local
-> `Pmic` class to standalone graceful-read pattern (constructor + ~5
-> methods, ~80–100 LOC), rebuild (no fullclean needed for .cc-only),
-> hand off to you for flash + extended conversation hold test."
+> items are done, including AXP2101 graceful reads (`8a2f344`).
+> AgoraESP32S3 datastream emotion is verified on hardware (`3ca911c`).
+> Weather is actually `=y` not OFF (handoff text was wrong); short
+> test was clean but Q#11 still needs a >=60s soak with repeated
+> weather queries to declare resolved. Next item is the user's call
+> from the Task 10 polish list (PollTouchpad double-tap, reset-settings
+> UX, capability matrix doc) or further hardening if soak reveals new
+> issues."
 
-Then proceed directly to Task 9. Don't burn cycles re-deriving the
-path-selection rationale or asking which task is next — both are
-pinned above.
+Then proceed to whichever Task 10 / hardening item the user picked.
+Don't burn cycles re-deriving the path-selection rationale or asking
+which task is next — both are pinned above.

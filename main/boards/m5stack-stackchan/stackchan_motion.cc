@@ -134,6 +134,13 @@ void StackchanMotion::Loop() {
         const DeviceState state = Application::GetInstance().GetDeviceState();
         const bool entered = (state != prev_state);
         if (entered) {
+            ESP_LOGI(kTag, "state change: %d -> %d (will run Tick%s)",
+                static_cast<int>(prev_state), static_cast<int>(state),
+                state == kDeviceStateIdle ? "Idle" :
+                state == kDeviceStateConnecting ? "Listening (via connecting)" :
+                state == kDeviceStateListening ? "Listening" :
+                state == kDeviceStateSpeaking ? "Speaking" :
+                state == kDeviceStateFatalError ? "Error" : "Nothing");
             state_enter_ms_ = NowMs();
             last_sub_action_ms_ = 0;
             prev_state = state;
@@ -170,10 +177,11 @@ void StackchanMotion::TickIdle(uint32_t t_ms, bool /*entered*/) {
 
 void StackchanMotion::TickListening(uint32_t /*t_ms*/, bool entered) {
     if (!entered) return;  // Hold pose; no per-tick work.
-    bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
-    bus_.WritePos(STACKCHAN_SERVO_ID_Y,
-                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp),
-                  /*time_ms*/300);
+    const uint16_t y_target = static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp);
+    const bool x_ok = bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
+    const bool y_ok = bus_.WritePos(STACKCHAN_SERVO_ID_Y, y_target, /*time_ms*/300);
+    ESP_LOGI(kTag, "TickListening: WritePos x=%d ok=%d y=%d ok=%d",
+        STACKCHAN_SERVO_X_CENTER, x_ok, y_target, y_ok);
 }
 
 void StackchanMotion::TickSpeaking(uint32_t /*t_ms*/, bool entered) {

@@ -22,12 +22,6 @@ constexpr BaseType_t kTaskCore = 1;
 constexpr TickType_t kTickPeriod = pdMS_TO_TICKS(50);  // 20 Hz
 
 constexpr int kIdleSwayAmplitude = 30;     // raw units (~9.4°)
-// Conversation pose: tilt face up so it meets a sitting user's eye line.
-// 1 raw ≈ 0.313°. K151 Y axis is mechanically ±45° from center (90° total
-// per M5 spec), which equals 144 raw. 140 leaves a small margin against the
-// hard stop so the servo doesn't stall on every entry. Applied on entering
-// either Listening or Speaking, then held (no nod, no back-drive).
-constexpr int kConversationYTiltUp = 140;
 constexpr int kErrorShakeAmplitude = 80;
 
 uint32_t NowMs() {
@@ -134,13 +128,6 @@ void StackchanMotion::Loop() {
         const DeviceState state = Application::GetInstance().GetDeviceState();
         const bool entered = (state != prev_state);
         if (entered) {
-            ESP_LOGI(kTag, "state change: %d -> %d (will run Tick%s)",
-                static_cast<int>(prev_state), static_cast<int>(state),
-                state == kDeviceStateIdle ? "Idle" :
-                state == kDeviceStateConnecting ? "Listening (via connecting)" :
-                state == kDeviceStateListening ? "Listening" :
-                state == kDeviceStateSpeaking ? "Speaking" :
-                state == kDeviceStateFatalError ? "Error" : "Nothing");
             state_enter_ms_ = NowMs();
             last_sub_action_ms_ = 0;
             prev_state = state;
@@ -148,16 +135,16 @@ void StackchanMotion::Loop() {
         const uint32_t t = NowMs() - state_enter_ms_;
 
         switch (state) {
-            case kDeviceStateIdle:        TickIdle(t, entered); break;
-            // Connecting fires when the user just kicked off a conversation
-            // (idle -> connecting). Treat it like Listening so the head tilts
-            // up immediately as conversational feedback, rather than waiting
-            // for the RTC channel to come up and the state to advance to
-            // Listening / Speaking.
-            case kDeviceStateConnecting:
-            case kDeviceStateListening:   TickListening(t, entered); break;
-            case kDeviceStateSpeaking:    TickSpeaking(t, entered); break;
-            case kDeviceStateFatalError:  TickError(t, entered); break;
+            case kDeviceStateIdle:       TickIdle(t, entered); break;
+            case kDeviceStateFatalError: TickError(t, entered); break;
+            // Connecting / Listening / Speaking deliberately do nothing on
+            // this board for now. Head-tilt-up was tried at +43.8°, but on
+            // K151 that lands at the Y-axis mechanical limit and either
+            // stalls the SCS servo or trips its angle/overload protection
+            // bit (which our WritePos status reader currently treats as
+            // success). Until we get a per-unit safe travel calibration
+            // and read back the SCS err byte at ESP_LOGW, the conversation
+            // states leave the head where idle parked it.
             default: break;
         }
     }
@@ -173,27 +160,6 @@ void StackchanMotion::TickIdle(uint32_t t_ms, bool /*entered*/) {
     bus_.WritePos(STACKCHAN_SERVO_ID_X,
                   static_cast<uint16_t>(STACKCHAN_SERVO_X_CENTER + off),
                   /*time_ms*/220);
-}
-
-void StackchanMotion::TickListening(uint32_t /*t_ms*/, bool entered) {
-    if (!entered) return;  // Hold pose; no per-tick work.
-    const uint16_t y_target = static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp);
-    const bool x_ok = bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
-    const bool y_ok = bus_.WritePos(STACKCHAN_SERVO_ID_Y, y_target, /*time_ms*/300);
-    ESP_LOGI(kTag, "TickListening: WritePos x=%d ok=%d y=%d ok=%d",
-        STACKCHAN_SERVO_X_CENTER, x_ok, y_target, y_ok);
-}
-
-void StackchanMotion::TickSpeaking(uint32_t /*t_ms*/, bool entered) {
-    // Conversation pose held silently — face stays tilted up at ~45° while AI
-    // speaks. The previous design did a periodic nod every 1500 ms; the user
-    // prefers a still pose during conversation. Re-issue the pose on entry in
-    // case we transitioned Idle -> Speaking without going through Listening.
-    if (!entered) return;
-    bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
-    bus_.WritePos(STACKCHAN_SERVO_ID_Y,
-                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp),
-                  /*time_ms*/300);
 }
 
 void StackchanMotion::TickError(uint32_t /*t_ms*/, bool entered) {

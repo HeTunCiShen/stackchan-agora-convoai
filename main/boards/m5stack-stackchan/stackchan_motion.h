@@ -40,8 +40,6 @@ private:
     void EnableVm(bool on);
 
     void TickIdle(uint32_t t_ms, bool entered);
-    void TickListening(uint32_t t_ms, bool entered);
-    void TickSpeaking(uint32_t t_ms, bool entered);
     void TickError(uint32_t t_ms, bool entered);
 
     m5::PY32IOExpander_Class& expander_;

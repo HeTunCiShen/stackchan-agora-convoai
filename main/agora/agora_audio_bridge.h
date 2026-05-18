@@ -55,6 +55,11 @@ private:
     std::vector<int16_t> outgoing_buffer_;
     uint32_t outgoing_frame_count_ = 0;
     uint32_t incoming_frame_count_ = 0;
+    // Diagnostic instrumentation for AEC-leak / cloud barge-in investigation.
+    // Logs post-AFE uplink peak and same-window downlink frame count once per ~1s.
+    int16_t diag_uplink_window_peak_ = 0;
+    uint32_t diag_uplink_frames_in_window_ = 0;
+    uint32_t diag_incoming_snapshot_ = 0;
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
     bool running_ = false;

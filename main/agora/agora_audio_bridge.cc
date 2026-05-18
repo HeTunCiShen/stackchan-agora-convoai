@@ -6,6 +6,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 namespace {
 
@@ -81,6 +82,9 @@ bool AgoraAudioBridge::Start(AudioCodec* codec, AudioService* audio_service, Ago
     running_ = true;
     outgoing_frame_count_ = 0;
     incoming_frame_count_ = 0;
+    diag_uplink_window_peak_ = 0;
+    diag_uplink_frames_in_window_ = 0;
+    diag_incoming_snapshot_ = 0;
 
     ESP_LOGI(kTag,
         "Audio bridge start: in=%dHz out=%dHz rtc=%dHz input_passthrough=%s output_passthrough=%s use_processed_input=%s",
@@ -178,6 +182,14 @@ void AgoraAudioBridge::PushIncomingPcm(const void* data, size_t len) {
     if (!running_ || data == nullptr || len == 0) {
         return;
     }
+
+    // [DIAG] Downlink choppy investigation. Measure per-frame latency phases.
+    // Threshold-gated: only WARN on slow frames so log stays quiet on healthy runs.
+    static int64_t s_last_entry_us = 0;
+    const int64_t t_entry_us = esp_timer_get_time();
+    const int64_t inter_call_us = (s_last_entry_us > 0) ? (t_entry_us - s_last_entry_us) : 0;
+    s_last_entry_us = t_entry_us;
+
     ++incoming_frame_count_;
 
     std::vector<int16_t> pcm(len / sizeof(int16_t));
@@ -200,12 +212,49 @@ void AgoraAudioBridge::PushIncomingPcm(const void* data, size_t len) {
             output = std::move(resampled);
         }
     }
+    const int64_t t_resampled_us = esp_timer_get_time();
+
+    // Sync write — async-write experiment (commit history) showed writer task
+    // couldn't sustain 50 fps on ESP32-S3 under typical priority/affinity,
+    // causing more aggregate audio loss than sync's occasional 25ms blocks.
     codec_->OutputData(output);
+    const int64_t t_done_us = esp_timer_get_time();
+
+    // [DIAG] Inter-call > 30ms = SDK delivered late (or our prior call blocked SDK).
+    // Total > 25ms = our pipeline can't keep up with the 20ms frame cadence.
+    const int64_t total_us = t_done_us - t_entry_us;
+    const int64_t output_us = t_done_us - t_resampled_us;
+    const int64_t resample_us = t_resampled_us - t_entry_us;
+    if (total_us > 25000 || inter_call_us > 30000) {
+        // Cast to int — ESP-IDF newlib-nano printf doesn't support %lld and silently
+        // corrupts the va_list, garbling subsequent args. Our timings fit in int.
+        ESP_LOGW(kTag, "Downlink slow: inter_call=%dus resample=%dus output=%dus total=%dus len=%u",
+            static_cast<int>(inter_call_us), static_cast<int>(resample_us),
+            static_cast<int>(output_us), static_cast<int>(total_us),
+            static_cast<unsigned>(len));
+    }
 }
 
 void AgoraAudioBridge::SendOutgoingPcm(std::vector<int16_t>&& mono) {
     if (!running_ || session_ == nullptr || !session_->is_started()) {
         return;
+    }
+
+    {
+        int16_t frame_peak = 0;
+        for (auto v : mono) {
+            int16_t a = static_cast<int16_t>(std::abs(static_cast<int>(v)));
+            if (a > frame_peak) frame_peak = a;
+        }
+        if (frame_peak > diag_uplink_window_peak_) diag_uplink_window_peak_ = frame_peak;
+        if (++diag_uplink_frames_in_window_ >= 17) {
+            uint32_t downlink_delta = incoming_frame_count_ - diag_incoming_snapshot_;
+            ESP_LOGI(kTag, "Uplink diag: peak=%d downlink_frames=%u (>0 = AI speaking)",
+                static_cast<int>(diag_uplink_window_peak_), static_cast<unsigned>(downlink_delta));
+            diag_incoming_snapshot_ = incoming_frame_count_;
+            diag_uplink_window_peak_ = 0;
+            diag_uplink_frames_in_window_ = 0;
+        }
     }
 
     std::vector<int16_t> samples = std::move(mono);

@@ -141,10 +141,16 @@ void StackchanMotion::Loop() {
         const uint32_t t = NowMs() - state_enter_ms_;
 
         switch (state) {
-            case kDeviceStateIdle:      TickIdle(t, entered); break;
-            case kDeviceStateListening: TickListening(t, entered); break;
-            case kDeviceStateSpeaking:  TickSpeaking(t, entered); break;
-            case kDeviceStateFatalError: TickError(t, entered); break;
+            case kDeviceStateIdle:        TickIdle(t, entered); break;
+            // Connecting fires when the user just kicked off a conversation
+            // (idle -> connecting). Treat it like Listening so the head tilts
+            // up immediately as conversational feedback, rather than waiting
+            // for the RTC channel to come up and the state to advance to
+            // Listening / Speaking.
+            case kDeviceStateConnecting:
+            case kDeviceStateListening:   TickListening(t, entered); break;
+            case kDeviceStateSpeaking:    TickSpeaking(t, entered); break;
+            case kDeviceStateFatalError:  TickError(t, entered); break;
             default: break;
         }
     }

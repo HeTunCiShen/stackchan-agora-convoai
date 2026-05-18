@@ -52,3 +52,10 @@ CONFIG_SENTINO_AGENT_OPTIONS_JSON="[{\"id\":\"e15116ba-1004-4d31-93e4-a001ae2a82
 # SpiLcdDisplay otherwise.
 CONFIG_USE_EMOTE_MESSAGE_STYLE=y
 CONFIG_FLASH_EXPRESSION_ASSETS=y
+
+# Asset partition filename length. Default of 16 truncates the emote
+# resource names (e.g. font_puhui_common_20_4.bin -> font_puhui_commo),
+# so emote_load_fonts() fails to find them at runtime even though they
+# are baked into the partition. Every Espressif emote sample
+# (esp_emote_gfx, image_player, esp_emote_expression) uses 32; matching.
+CONFIG_MMAP_FILE_NAME_LENGTH=32

@@ -22,8 +22,12 @@ constexpr BaseType_t kTaskCore = 1;
 constexpr TickType_t kTickPeriod = pdMS_TO_TICKS(50);  // 20 Hz
 
 constexpr int kIdleSwayAmplitude = 30;     // raw units (~9.4°)
-constexpr int kListeningYTiltUp = 40;      // raw, positive = look up
-constexpr int kSpeakingNodAmplitude = 25;
+// Conversation pose: tilt face up so it meets a sitting user's eye line.
+// 1 raw ≈ 0.313°. K151 Y axis is mechanically ±45° from center (90° total
+// per M5 spec), which equals 144 raw. 140 leaves a small margin against the
+// hard stop so the servo doesn't stall on every entry. Applied on entering
+// either Listening or Speaking, then held (no nod, no back-drive).
+constexpr int kConversationYTiltUp = 140;
 constexpr int kErrorShakeAmplitude = 80;
 
 uint32_t NowMs() {
@@ -162,21 +166,20 @@ void StackchanMotion::TickListening(uint32_t /*t_ms*/, bool entered) {
     if (!entered) return;  // Hold pose; no per-tick work.
     bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
     bus_.WritePos(STACKCHAN_SERVO_ID_Y,
-                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kListeningYTiltUp),
+                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp),
                   /*time_ms*/300);
 }
 
-void StackchanMotion::TickSpeaking(uint32_t t_ms, bool /*entered*/) {
-    // Periodic nod: schedule next nod every 1500 ms.
-    if (t_ms - last_sub_action_ms_ < 1500) return;
-    last_sub_action_ms_ = t_ms;
+void StackchanMotion::TickSpeaking(uint32_t /*t_ms*/, bool entered) {
+    // Conversation pose held silently — face stays tilted up at ~45° while AI
+    // speaks. The previous design did a periodic nod every 1500 ms; the user
+    // prefers a still pose during conversation. Re-issue the pose on entry in
+    // case we transitioned Idle -> Speaking without going through Listening.
+    if (!entered) return;
+    bus_.WritePos(STACKCHAN_SERVO_ID_X, STACKCHAN_SERVO_X_CENTER, /*time_ms*/300);
     bus_.WritePos(STACKCHAN_SERVO_ID_Y,
-                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER + kSpeakingNodAmplitude),
-                  /*time_ms*/200);
-    vTaskDelay(pdMS_TO_TICKS(250));
-    bus_.WritePos(STACKCHAN_SERVO_ID_Y,
-                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kSpeakingNodAmplitude),
-                  /*time_ms*/200);
+                  static_cast<uint16_t>(STACKCHAN_SERVO_Y_CENTER - kConversationYTiltUp),
+                  /*time_ms*/300);
 }
 
 void StackchanMotion::TickError(uint32_t /*t_ms*/, bool entered) {

@@ -101,15 +101,18 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
 
     es7210_codec_cfg_t es7210_cfg = {};
     es7210_cfg.ctrl_if = in_ctrl_if_;
-    // [STACKCHAN_MIC_DIAG] All 4 ES7210 channels enabled so the one-shot
-    // 4-channel scan in EnableInput can locate the second physical
-    // microphone the M5 K151 spec advertises. A prior validation found
-    // signal on TDM slot 0 only, but tested only slots 0 and 1; the K151
-    // adds a second mic in the head whose ES7210 channel was never
-    // confirmed. After diagnosis we revert to a focused mask matching
-    // the actual mic wiring.
-    es7210_cfg.mic_selected = (uint8_t)(
-        ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4);
+    // Stack-chan dual-mic wiring (confirmed by 2026-05-18 4-channel scan):
+    //   slot 0 = MIC1 = front mic (peaks 300-430 active vs 11-69 silent slots)
+    //   slot 1 = MIC2 = silent / unused
+    //   slot 2 = MIC3 = head mic
+    //   slot 3 = MIC4 = silent / unused
+    // No hardware reference channel — there is no speaker-output tap into any
+    // ES7210 channel on this board, so AEC stays on software_ref(common).
+    // For now we keep MIC1-only single-mic capture: AFE expects 1 mic + 1
+    // software-ref channel layout, and switching to dual-mic + beamforming
+    // requires AFE re-config plus channel=3 reads (MIC2 sits silent in the
+    // middle slot). Documented as future work.
+    es7210_cfg.mic_selected = ES7210_SEL_MIC1;
     in_codec_if_ = es7210_codec_new(&es7210_cfg);
     assert(in_codec_if_ != NULL);
 
@@ -237,67 +240,6 @@ void CoreS3AudioCodec::EnableInput(bool enable) {
         return;
     }
     if (enable) {
-        // [STACKCHAN_MIC_DIAG] One-shot 4-channel TDM scan to locate physical
-        // mic wiring. Opens all 4 ES7210 slots, reads ~1 s of audio per phase,
-        // logs per-channel peak, then closes. Then falls through to the normal
-        // production open below. Phases are timed (~5 s each) so the operator
-        // can tap each physical mic on cue while watching the serial log.
-        static bool diag_done = false;
-        if (!diag_done) {
-            diag_done = true;
-            esp_codec_dev_sample_info_t diag_fs = {
-                .bits_per_sample = 16,
-                .channel = 4,
-                .channel_mask = 0,  // all channels
-                .sample_rate = (uint32_t)output_sample_rate_,
-                .mclk_multiple = 0,
-            };
-            if (esp_codec_dev_open(input_dev_, &diag_fs) == ESP_CODEC_DEV_OK) {
-                ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_,
-                    ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) |
-                    ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
-                    input_gain_));
-                constexpr int kDiagFrames = 1024;  // ~42 ms at 24 kHz
-                constexpr int kPhaseIters = 24;     // ~1 s per phase
-                const size_t kDiagBufBytes = sizeof(int16_t) * kDiagFrames * 4;
-                int16_t* buf = static_cast<int16_t*>(heap_caps_malloc(kDiagBufBytes, MALLOC_CAP_8BIT));
-                if (buf == nullptr) {
-                    ESP_LOGW(TAG, "[MIC-DIAG] heap_caps_malloc failed; skipping scan.");
-                } else {
-                    const char* phase_labels[] = {
-                        "1/4 quiet (ambient floor)",
-                        "2/4 tap front mic on Stack-chan body",
-                        "3/4 tap second mic on Stack-chan head/back",
-                        "4/4 speak to confirm + (if AI talks now) see ref",
-                    };
-                    ESP_LOGI(TAG, "[MIC-DIAG] 4-channel scan starting. 4 phases x ~1 s each.");
-                    for (int phase = 0; phase < 4; ++phase) {
-                        ESP_LOGI(TAG, "[MIC-DIAG] Phase %s — start NOW", phase_labels[phase]);
-                        vTaskDelay(pdMS_TO_TICKS(500));  // give operator a moment
-                        int16_t peak[4] = {0};
-                        for (int iter = 0; iter < kPhaseIters; ++iter) {
-                            if (esp_codec_dev_read(input_dev_, buf, kDiagBufBytes) != ESP_CODEC_DEV_OK) {
-                                continue;
-                            }
-                            for (int i = 0; i < kDiagFrames; ++i) {
-                                for (int ch = 0; ch < 4; ++ch) {
-                                    int16_t v = static_cast<int16_t>(std::abs(buf[i * 4 + ch]));
-                                    if (v > peak[ch]) peak[ch] = v;
-                                }
-                            }
-                        }
-                        ESP_LOGI(TAG, "[MIC-DIAG] Phase %d peaks: ch0=%d ch1=%d ch2=%d ch3=%d",
-                            phase + 1, peak[0], peak[1], peak[2], peak[3]);
-                    }
-                    free(buf);
-                    ESP_LOGI(TAG, "[MIC-DIAG] Scan complete. Closing diag handle, opening production.");
-                }
-                ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
-            } else {
-                ESP_LOGW(TAG, "[MIC-DIAG] 4-channel open failed; falling back to production 2-channel.");
-            }
-        }
-
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
             .channel = 2,

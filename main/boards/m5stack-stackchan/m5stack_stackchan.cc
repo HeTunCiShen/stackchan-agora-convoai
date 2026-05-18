@@ -467,6 +467,14 @@ private:
         esp_lcd_panel_invert_color(panel, true);
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        // Stack-chan was forked from m5stack-core-s3 which lets SpiLcdDisplay
+        // do the panel power-on inside its own init. EmoteDisplay does not
+        // touch the panel at all — it assumes the caller already turned the
+        // display output on. Without this call the ILI9342 stays in
+        // post-init "display off" mode and the screen is black, even though
+        // the rendering pipeline runs correctly. esp-vocat carries the same
+        // call (esp_vocat.cc:554); this is parity.
+        esp_lcd_panel_disp_on_off(panel, true);
 
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
         // EmoteDisplay renders the LCD as a state-driven emoji face

@@ -1,3 +1,20 @@
+# ⚠️ 这里才是开发现场，别去主仓库改文件 ⚠️
+
+**你（Claude）现在在 worktree `.worktrees/stackchan-demo/`，分支 `feature/m5stack-stackchan`。这是对的位置。**
+
+主仓库 `/Users/liangzheng/Desktop/esp32s3-20260523/` 那边只是 snapshot 参考，**不要去那里改任何源码**。如果 session_start 显示 `Current branch: main`，那是主仓库视角，**实际工作目录是这个 worktree**。判别方式：
+
+- 当前目录跑 `git log --oneline -5` 应该看到 `898333e`、`8a2f344`、`6dd6c81` 等开发 commit
+- 主仓库 `git log --oneline -5` 只有 2 个 snapshot commit
+
+**另外这份 CLAUDE.md 内容严重过期**（"选型阶段、还没写代码"），但实际仓库已经到 demo 二阶段优化。代码里 `main/agora/`、`main/boards/m5stack-stackchan/` 已经写完，**不要按下面"阶段 1：方案选型"指引行动**。以代码 + git log + memory 为准。
+
+实际目标板：`m5stack-stackchan`（从 m5stack-core-s3 fork 出来，commit `f8013ee`），用 CoreS3AudioCodec（ES8311 + ES7210 + AW88298），AEC 走 software_ref(common) 路径。
+
+---
+
+> 下面是原始交接稿（保留供历史参考，但内容已过期，不要按此行动）：
+
 # 项目：在 M5Stack Stack-chan 上跑 Agora Conversational AI
 
 > 这份文档是 claude.ai 上前期方案讨论的交接稿。读完后你应当掌握：

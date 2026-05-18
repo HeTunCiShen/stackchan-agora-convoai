@@ -108,7 +108,7 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     // adds a second mic in the head whose ES7210 channel was never
     // confirmed. After diagnosis we revert to a focused mask matching
     // the actual mic wiring.
-    es7210_cfg.mic_selected = (es7210_input_mics_t)(
+    es7210_cfg.mic_selected = (uint8_t)(
         ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4);
     in_codec_if_ = es7210_codec_new(&es7210_cfg);
     assert(in_codec_if_ != NULL);

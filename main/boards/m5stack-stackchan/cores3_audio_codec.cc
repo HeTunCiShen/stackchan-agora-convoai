@@ -14,15 +14,23 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
-    // Stack-chan tuning (2026-05-14): demo pickup-distance test on real
-    // hardware found 30 dB mic gain + 70 default output volume required
-    // shouting and ear-close listening to converse. Bumped mic gain by
-    // ~6 dB and default output by 20 points. The default output_volume_
-    // value is only honoured when NVS has no "audio/output_volume" key
-    // (i.e. fresh flash or after erase-flash) -- on previously-provisioned
-    // devices, AudioCodec::Start() reads the stored value instead.
+    // Stack-chan mic gain: 36 dB landed by the 2026-05-14 pickup-distance pass.
+    // Stack-chan output volume: 75 is the AW88298 hardware ceiling for clean
+    // duplex on this board. Background: AW88298 has two operating modes that
+    // both lose. With Smart Boost ON, the DC-DC converter's switching EMI
+    // couples into I2S/MCU clocking and causes periodic "音截断了一下" audio
+    // artifacts. With Smart Boost OFF (init default REG61=0x0673), Class-D
+    // saturates against PVDD ~5V above vol ~75 — AEC residual spikes >25k on
+    // int16 → cloud Sentino sees real energy → barge-in cuts TTS. Vol 75 sits
+    // just below the saturation knee with boost off. The VoCat reference
+    // board (ES8311 + GPIO PA — no boost converter, no Class-D saturation at
+    // this SPL) runs the same upstream firmware smoothly at higher loudness;
+    // that path is not available on Stack-chan without changing hardware.
+    // Default is only honoured on fresh flash (no "audio/output_volume" NVS
+    // key); AudioCodec::Start() reads the stored value on provisioned units,
+    // so EnableOutput() below also re-clamps to 75 to defeat older NVS values.
     input_gain_ = 36;
-    output_volume_ = 90;
+    output_volume_ = 75;
 
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
 
@@ -56,6 +64,15 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     aw88298_cfg.hw_gain.pa_gain = 1;
     out_codec_if_ = aw88298_codec_new(&aw88298_cfg);
     assert(out_codec_if_ != NULL);
+
+    // Smart Boost stays disabled (REG61 keeps the init default 0x0673). The
+    // boost converter raises Class-D headroom for loud output, but its DC-DC
+    // switching couples EMI into I2S/MCU clocking on this board and causes
+    // audible periodic "音截断了一下" artifacts (see header comment on the
+    // AW88298 trade-off). If a future demo decides loudness > smoothness, the
+    // re-enable is one register write:
+    //     out_codec_if_->set_reg(out_codec_if_, 0x61, 0x6673);
+    // Accept the EMI choppy as the cost.
 
     esp_codec_dev_cfg_t dev_cfg = {
         .dev_type = ESP_CODEC_DEV_TYPE_OUT,
@@ -240,8 +257,11 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
             .mclk_multiple = 0,
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
+        // Re-clamp output_volume_ to defeat any older NVS-stored value above 75.
+        // See constructor for the AW88298 trade-off rationale.
+        output_volume_ = 75;
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
-        ESP_LOGI(TAG, "Output volume applied: %d / 100 (NVS-overridable; class default = 90)", output_volume_);
+        ESP_LOGI(TAG, "Output volume applied: %d / 100 (AW88298 ceiling — see constructor)", output_volume_);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }

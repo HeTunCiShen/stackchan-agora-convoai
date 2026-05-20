@@ -275,23 +275,15 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
         ESP_LOGI(TAG, "Output volume applied: %d / 100 (AW88298 ceiling — see constructor)", output_volume_);
 
-        // 2026-05-20 retry: Smart Boost ON (REG61 = 0x6673) AFTER open so it
-        // sticks (aw88298_open writes 0x0673 = boost OFF as its init step).
-        // Goal: more PVDD headroom for Class-D → linear output → AEC actually
-        // cancels echo → cloud Sentino stops barging in on us. Earlier attempt
-        // wrote before open and got clobbered (audible: volume unchanged,
-        // mic still clipped to INT16 max during AI playback).
-        {
-            const int kRegSmartBoostCtrl = 0x61;
-            const int kRegValBoostOn = 0x6673;
-            // const int kRegValBoostOff = 0x0673;  // flip here if EMI clicks return
-            const audio_codec_if_t* codec_if = out_codec_if_;
-            if (codec_if != nullptr && codec_if->set_reg != nullptr) {
-                int boost_ret = codec_if->set_reg(codec_if, kRegSmartBoostCtrl, kRegValBoostOn);
-                ESP_LOGI(TAG, "AW88298 Smart Boost write (post-open): reg=0x%02x val=0x%04x ret=%d",
-                    kRegSmartBoostCtrl, kRegValBoostOn, boost_ret);
-            }
-        }
+        // Smart Boost left OFF (aw88298_open init default REG61 = 0x0673).
+        // The 2026-05-20 retry that wrote 0x6673 here did not measurably
+        // change output loudness on this board (PVDD boost from 5 V → 7-8 V
+        // didn't push more SPL through this speaker), and did not help the
+        // AEC residual situation. The "EMI 音截断" symptom that was once
+        // attributed to boost is now believed to have been CPU starvation
+        // (it stopped happening once Core 1 had headroom). Keeping boost
+        // off as the factory-parity default. Flip to 0x6673 here if a
+        // future hardware/firmware combo would actually benefit.
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }

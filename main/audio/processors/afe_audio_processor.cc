@@ -160,98 +160,12 @@ bool AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
         return false;
     }
 
-    // 2026-05-20: separate AEC-feed task on Core 0. Depth 2 (not 8) — AEC
-    // residual goes up sharply when the queue backs up because the mic
-    // frames are processed late while reference data is still fed in real
-    // time on the agora thread, so mic/ref drift apart. Capping at 2 frames
-    // = 20 ms max drift; if the consumer can't keep up we'd rather drop
-    // the producer's frame (one-shot AEC miss, recovers in 10 ms) than
-    // accumulate alignment error that breaks AEC for seconds.
-    constexpr size_t kFeedQueueDepth = 2;
-    feed_queue_ = xQueueCreate(kFeedQueueDepth, sizeof(std::vector<int16_t>*));
-    if (feed_queue_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to create AFE feed queue");
-        afe_iface_->destroy(afe_data_);
-        afe_data_ = nullptr;
-        afe_iface_ = nullptr;
-        return false;
-    }
-
-    // 8192 words = 32 KB. Initial attempt of 4096 words overflowed inside
-    // afe_iface_->feed → AEC FIR (which is also why AudioProcessorTask sits
-    // at the same depth). FIR kernels stack large temporaries.
-    constexpr size_t kFeedTaskStackDepth = 8192;
-    if (feed_task_stack_ == nullptr) {
-        feed_task_stack_ = static_cast<StackType_t*>(
-            heap_caps_malloc(kFeedTaskStackDepth * sizeof(StackType_t), MALLOC_CAP_SPIRAM));
-    }
-    if (feed_task_buffer_ == nullptr) {
-        feed_task_buffer_ = static_cast<StaticTask_t*>(
-            heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
-    }
-    if (feed_task_stack_ == nullptr || feed_task_buffer_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to allocate AFE feed-task memory");
-        if (feed_task_buffer_ != nullptr) {
-            heap_caps_free(feed_task_buffer_);
-            feed_task_buffer_ = nullptr;
-        }
-        if (feed_task_stack_ != nullptr) {
-            heap_caps_free(feed_task_stack_);
-            feed_task_stack_ = nullptr;
-        }
-        vQueueDelete(feed_queue_);
-        feed_queue_ = nullptr;
-        afe_iface_->destroy(afe_data_);
-        afe_data_ = nullptr;
-        afe_iface_ = nullptr;
-        return false;
-    }
-    // Priority 6 (one above gfx_core's 5) so the AEC consumer never gets
-    // stalled behind frame rendering. AEC mic/ref alignment depends on
-    // FeedTask draining the queue quickly. UI frame loss is preferable to
-    // AEC drift.
-    feed_task_handle_ = xTaskCreateStaticPinnedToCore([](void* arg) {
-        auto this_ = (AfeAudioProcessor*)arg;
-        this_->FeedTask();
-    }, "afe_feed", kFeedTaskStackDepth, this, 6, feed_task_stack_, feed_task_buffer_, 0);
-    if (feed_task_handle_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to create AFE feed task");
-        heap_caps_free(feed_task_buffer_);
-        feed_task_buffer_ = nullptr;
-        heap_caps_free(feed_task_stack_);
-        feed_task_stack_ = nullptr;
-        vQueueDelete(feed_queue_);
-        feed_queue_ = nullptr;
-        afe_iface_->destroy(afe_data_);
-        afe_data_ = nullptr;
-        afe_iface_ = nullptr;
-        return false;
-    }
-
     initialized_ = true;
-    ESP_LOGI(TAG, "AFE processor + feed tasks created (feed task pinned Core 0)");
+    ESP_LOGI(TAG, "AFE processor task created");
     return true;
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {
-    // Tell FeedTask to exit cleanly: push a nullptr sentinel + drain.
-    if (feed_queue_ != nullptr) {
-        std::vector<int16_t>* sentinel = nullptr;
-        xQueueSend(feed_queue_, &sentinel, 0);
-        // Give the task a chance to consume the sentinel and exit
-        if (feed_task_handle_ != nullptr) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        // Drain anything still queued
-        std::vector<int16_t>* frame = nullptr;
-        while (xQueueReceive(feed_queue_, &frame, 0) == pdTRUE) {
-            if (frame != nullptr) {
-                delete frame;
-            }
-        }
-        vQueueDelete(feed_queue_);
-        feed_queue_ = nullptr;
-    }
     if (afe_data_ != nullptr) {
         afe_iface_->destroy(afe_data_);
     }
@@ -260,12 +174,6 @@ AfeAudioProcessor::~AfeAudioProcessor() {
     }
     if (processor_task_stack_ != nullptr) {
         heap_caps_free(processor_task_stack_);
-    }
-    if (feed_task_buffer_ != nullptr) {
-        heap_caps_free(feed_task_buffer_);
-    }
-    if (feed_task_stack_ != nullptr) {
-        heap_caps_free(feed_task_stack_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -278,34 +186,12 @@ size_t AfeAudioProcessor::GetFeedSize() {
 }
 
 void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
-    // 2026-05-20: this is now the *producer* side. Just hand the frame off to
-    // the feed_queue_ and return immediately so the calling task (audio_input
-    // on Core 1) is not blocked by AEC FIR processing. The actual heavy work
-    // (input_buffer_.insert + afe_iface_->feed) runs in FeedTask on Core 0.
-    if (afe_data_ == nullptr || data.empty() || feed_queue_ == nullptr) {
-        return;
-    }
-    if (!IsRunning()) {
-        return;
-    }
-    auto* frame = new (std::nothrow) std::vector<int16_t>(std::move(data));
-    if (frame == nullptr) {
-        return;
-    }
-    if (xQueueSend(feed_queue_, &frame, 0) != pdTRUE) {
-        // Queue full -- back-pressuring audio_input would stall I2S DMA, so
-        // we drop instead. Rare under steady-state; transient drops show up
-        // as a brief uncancelled-echo blip rather than a glitch.
-        delete frame;
-    }
-}
-
-void AfeAudioProcessor::FeedSync(std::vector<int16_t>&& data) {
     if (afe_data_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    // Check running state inside lock to avoid TOCTOU race with Stop()
     if (!IsRunning()) {
         return;
     }
@@ -318,30 +204,17 @@ void AfeAudioProcessor::FeedSync(std::vector<int16_t>&& data) {
     }
 }
 
-void AfeAudioProcessor::FeedTask() {
-    while (true) {
-        std::vector<int16_t>* frame = nullptr;
-        if (xQueueReceive(feed_queue_, &frame, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
-        if (frame == nullptr) {
-            // Sentinel used during shutdown.
-            break;
-        }
-        FeedSync(std::move(*frame));
-        delete frame;
-    }
-    vTaskDelete(NULL);
-}
-
 void AfeAudioProcessor::FeedReference(std::vector<int16_t>&& data) {
     if (afe_data_ == nullptr || !codec_->using_software_input_reference() || data.empty()) {
         return;
     }
 
-    // Uses reference_buffer_mutex_ (NOT input_buffer_mutex_) so the agora
-    // downlink thread is not blocked while FeedTask holds input_buffer_mutex_
-    // for AEC FIR processing on Core 0.
+    // Uses reference_buffer_mutex_ (split from input_buffer_mutex_ during
+    // the 2026-05-20 off-core experiment) so the agora downlink thread
+    // can update ref data without contending against Feed's AEC FIR work.
+    // Now that Feed is synchronous again the split is no longer strictly
+    // necessary, but it's a small improvement to keep — the agora thread
+    // is held shorter when accumulating ref.
     std::lock_guard<std::mutex> lock(reference_buffer_mutex_);
     if (!IsRunning()) {
         return;
@@ -363,23 +236,14 @@ void AfeAudioProcessor::Start() {
 void AfeAudioProcessor::Stop() {
     xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
 
-    // Drain any frames still queued for the feed task before we wipe the
-    // input buffer; otherwise the FeedTask wakes up after Stop() and
-    // happily insert()s post-reset state into AFE.
-    if (feed_queue_ != nullptr) {
-        std::vector<int16_t>* frame = nullptr;
-        while (xQueueReceive(feed_queue_, &frame, 0) == pdTRUE) {
-            delete frame;
-        }
-    }
-
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     if (afe_data_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
     input_buffer_.clear();
-    // reference_buffer_ has its own mutex now (decoupled from input mutex
-    // so the agora downlink path is non-blocking); grab it briefly to clear.
+    // reference_buffer_ kept on its own mutex (decoupled 2026-05-20 so the
+    // agora downlink path's FeedReference does not contend with this Stop();
+    // harmless to keep even now that Feed is synchronous again).
     {
         std::lock_guard<std::mutex> ref_lock(reference_buffer_mutex_);
         reference_buffer_.clear();

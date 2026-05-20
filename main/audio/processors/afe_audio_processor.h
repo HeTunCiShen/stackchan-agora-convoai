@@ -4,7 +4,6 @@
 #include <esp_afe_sr_models.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/queue.h>
 #include <freertos/event_groups.h>
 
 #include <string>
@@ -37,17 +36,6 @@ private:
     TaskHandle_t processor_task_handle_ = nullptr;
     StaticTask_t* processor_task_buffer_ = nullptr;
     StackType_t* processor_task_stack_ = nullptr;
-    // 2026-05-20 refactor: AEC/NS work moved off audio_input task. Producer
-    // (audio_input on Core 1) just reads I2S and posts to feed_queue_; consumer
-    // task feed_task_ runs on Core 0 and calls the actual afe_iface_->feed
-    // (which is what the watchdog backtrace pinned at >60% of one core).
-    // Queue holds std::vector<int16_t>* heap allocs; depth bounded so producer
-    // never blocks — overflow drops the frame (rare except under transient
-    // load; preferable to back-pressuring audio_input which would stall I2S DMA).
-    QueueHandle_t feed_queue_ = nullptr;
-    TaskHandle_t feed_task_handle_ = nullptr;
-    StaticTask_t* feed_task_buffer_ = nullptr;
-    StackType_t* feed_task_stack_ = nullptr;
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     std::function<void(std::vector<int16_t>&& data)> output_callback_;
@@ -75,8 +63,6 @@ private:
     bool initialized_ = false;
 
     void AudioProcessorTask();
-    void FeedTask();                                              // 2026-05-20 refactor
-    void FeedSync(std::vector<int16_t>&& data);                   // Renamed body of old Feed
     void FeedHardwareInputFramesLocked(size_t feed_size);
     void FeedSoftwareReferenceFramesLocked(size_t feed_size);
 };

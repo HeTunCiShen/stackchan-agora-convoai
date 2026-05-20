@@ -146,17 +146,18 @@ void AudioService::Start() {
 
 #if CONFIG_USE_AUDIO_PROCESSOR
     /* Start the audio input task.
-     * Pinned to Core 1 (same as audio_communica/AFE) per the 2026-05-20 CPU
-     * triage: at idle this task is ~0% but during conversation it consumes
-     * ~86% of one core. Previously pinned to Core 0, which then starved
-     * gfx_core (UI) — Core 0 hit 99% utilisation, animations dropped frames.
-     * Co-locating with AFE on Core 1 also avoids cross-core IPI for the
-     * input pipeline. */
+     * Pinned to Core 0 (xiaozhi upstream default). Tried Core 1 on
+     * 2026-05-20 to relieve Core 0 / UI starvation during conversation, but
+     * keeping audio_input next to AgoraRTC on Core 1 led to >99% Core 1
+     * load and watchdog trips. Tried decoupling Feed into an off-core task,
+     * but ESP-SR AEC lost convergence due to mic/ref timing jitter. The
+     * stable demo path is the original: audio_input + Feed sync on Core 0.
+     * UI animation stutters during conversation are accepted as the trade. */
     xTaskCreatePinnedToCore([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->AudioInputTask();
         vTaskDelete(NULL);
-    }, "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 1);
+    }, "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
 
     /* Start the audio output task */
     xTaskCreate([](void* arg) {

@@ -19,13 +19,26 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
-    // Stack-chan mic gain: 30 dB, matching upstream m5stack-core-s3 and VoCat.
-    // We previously ran 36 dB (2026-05-14 pickup-distance pass) to extend
-    // conversational range, but +6 dB doubled the AEC residual reaching the
-    // cloud Sentino VAD and made false-trigger barge-in worse at output_volume
-    // 75. Returning to factory parity halves the residual; user accepts a
-    // shorter pickup distance (~30-50 cm) as the trade. If pickup feels too
-    // short, bump in +2 dB steps and watch for barge-in regressions.
+    // Stack-chan mic gain: 24 dB.
+    //
+    // History: started at 36 dB (2026-05-14 pickup-distance pass), dropped
+    // to 30 dB (2026-05-18 "factory parity"), now down to 24 dB
+    // (2026-05-20).
+    //
+    // Why 24 dB now: at 30 dB the mic ADC was clipping (peak=32767 in
+    // AgoraAudio: Uplink diag log) during loud syllables of the AI's TTS.
+    // Once ADC clips, AEC can't recover — it's an in-band nonlinear
+    // distortion that the linear adaptive filter can't model. Result: the
+    // AFE-processed uplink peak rode at 25-32 k, cloud Sentino read it as
+    // user-speaking energy, AI got barged-in mid-sentence constantly. -6 dB
+    // halves the analog signal at the ADC pin so the loudest echo lands at
+    // ~16 k instead of 32 k+ — well inside the linear range where AEC
+    // actually works.
+    //
+    // Trade: pickup distance drops from ~50 cm to ~30 cm. For desktop demo
+    // (user in front, ~30 cm away) this is fine. If you want more range
+    // try 27 dB as the middle step. Don't go back to 30+ without also
+    // dropping output_volume below 75.
     //
     // Stack-chan output volume: 75 is the AW88298 hardware ceiling for clean
     // duplex on this board. Background: AW88298 has two operating modes that
@@ -41,7 +54,7 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     // Default is only honoured on fresh flash (no "audio/output_volume" NVS
     // key); AudioCodec::Start() reads the stored value on provisioned units,
     // so EnableOutput() below also re-clamps to 75 to defeat older NVS values.
-    input_gain_ = 30;
+    input_gain_ = 24;
     output_volume_ = 75;
 
     CreateDuplexChannels(mclk, bclk, ws, dout, din);

@@ -22,7 +22,7 @@
 // Conversation request parameters.
 #define SENTINO_CONVERSATION_SAMPLE_RATE 16000
 #define SENTINO_LANGUAGES_JSON "[\"zh\",\"en\"]"
-#define SENTINO_GREETING_MESSAGE ""
+#define SENTINO_GREETING_MESSAGE "Hi there, how can I help you today"
 
 // Optional device metadata attached to the conversation request.
 #define SENTINO_DEVICE_TIMEZONE "Asia/Shanghai"

@@ -82,6 +82,12 @@ private:
     std::deque<std::function<void()>> main_tasks_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
+    // Periodically (every 5s) flips the idle face between the standard
+    // "neutral" pose and a random pick from kIdleAlternateEmotions. Runs
+    // only while DeviceState == Idle; otherwise the callback is a no-op.
+    esp_timer_handle_t idle_emotion_timer_handle_ = nullptr;
+    bool idle_emotion_show_alternate_ = false;
+    int idle_emotion_last_alt_index_ = -1;
     DeviceStateMachine state_machine_;
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
@@ -98,6 +104,7 @@ private:
     int clock_ticks_ = 0;
 
     void HandleStateChangedEvent();
+    void TickIdleEmotion();
     void HandleToggleChatEvent();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();

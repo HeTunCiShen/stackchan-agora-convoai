@@ -8,6 +8,7 @@
 #include <cstring>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <esp_random.h>
 #include <esp_heap_caps.h>
 #include <initializer_list>
 #include <unordered_map>
@@ -698,6 +699,26 @@ Application::Application() {
         .skip_unhandled_events = true,
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    esp_timer_create_args_t idle_emotion_timer_args = {
+        .callback = [](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            // Only act while idle. Defer the actual SetEmotion call onto
+            // the main loop via Schedule() so it serialises with cloud-
+            // pushed emotion changes from the datastream path.
+            if (app->GetDeviceState() != kDeviceStateIdle) {
+                return;
+            }
+            app->Schedule([app]() {
+                app->TickIdleEmotion();
+            });
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "idle_emote",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_create(&idle_emotion_timer_args, &idle_emotion_timer_handle_);
 }
 
 Application::~Application() {
@@ -706,6 +727,10 @@ Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
+    }
+    if (idle_emotion_timer_handle_ != nullptr) {
+        esp_timer_stop(idle_emotion_timer_handle_);
+        esp_timer_delete(idle_emotion_timer_handle_);
     }
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
@@ -800,6 +825,11 @@ void Application::Initialize() {
 
     board.StartNetwork();
     display->UpdateStatusBar(true);
+
+    // Periodic per-task CPU%/affinity/stack dump for the Stack-chan
+    // performance triage pass (see docs/superpowers/specs/2026-05-20-cpu-triage).
+    // Turn off by changing 5000 → 0 once enough data has been collected.
+    SystemInfo::StartStatsPrinter(5000);
 }
 
 void Application::Run() {
@@ -876,12 +906,71 @@ void Application::HandleNetworkDisconnectedEvent() {
     Board::GetInstance().GetDisplay()->UpdateStatusBar(true);
 }
 
+namespace {
+// Curated cycling list. Excludes "neutral" itself (that's the resting pose)
+// and "winking" (the asset maps it to neutral.eaf, so it would look identical).
+// All names must appear in NormalizeEmotionName's allowed set and resolve to
+// a distinct .eaf in the 320_240/emote.json mapping.
+constexpr const char* kIdleAlternateEmotions[] = {
+    "happy",      // Happy.eaf
+    "sad",        // Sad.eaf
+    "sleepy",     // sleep.eaf
+    "thinking",   // confused.eaf
+    "surprised",  // shocked.eaf
+    "confused",   // confused.eaf — slight repeat with thinking but ok
+};
+constexpr int kIdleAlternateCount =
+    sizeof(kIdleAlternateEmotions) / sizeof(kIdleAlternateEmotions[0]);
+}  // namespace
+
+void Application::TickIdleEmotion() {
+    // Defensive re-check; state could have changed between timer fire and main loop.
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return;
+    }
+    auto display = Board::GetInstance().GetDisplay();
+    if (display == nullptr) {
+        return;
+    }
+    if (!idle_emotion_show_alternate_) {
+        // Pick a random alternate, never the same as last time.
+        int idx;
+        if (kIdleAlternateCount <= 1) {
+            idx = 0;
+        } else {
+            do {
+                idx = esp_random() % kIdleAlternateCount;
+            } while (idx == idle_emotion_last_alt_index_);
+        }
+        idle_emotion_last_alt_index_ = idx;
+        display->SetEmotion(kIdleAlternateEmotions[idx]);
+    } else {
+        display->SetEmotion("neutral");
+    }
+    idle_emotion_show_alternate_ = !idle_emotion_show_alternate_;
+}
+
 void Application::HandleStateChangedEvent() {
     clock_ticks_ = 0;
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     board.GetLed()->OnStateChanged();
+
+    // Idle face cycling: run only while in Idle. Stop in any other state
+    // so cloud-pushed emotions don't get clobbered mid-conversation.
+    if (idle_emotion_timer_handle_ != nullptr) {
+        const bool was_running = esp_timer_is_active(idle_emotion_timer_handle_);
+        const bool want_running = (GetDeviceState() == kDeviceStateIdle);
+        if (want_running && !was_running) {
+            // Reset cycle so we always start with an alternate after 5s, not
+            // with a redundant "neutral" right after the state change set it.
+            idle_emotion_show_alternate_ = false;
+            esp_timer_start_periodic(idle_emotion_timer_handle_, 5'000'000);
+        } else if (!want_running && was_running) {
+            esp_timer_stop(idle_emotion_timer_handle_);
+        }
+    }
 
     switch (GetDeviceState()) {
         case kDeviceStateStarting:

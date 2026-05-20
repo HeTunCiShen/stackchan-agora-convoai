@@ -145,12 +145,18 @@ void AudioService::Start() {
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
 #if CONFIG_USE_AUDIO_PROCESSOR
-    /* Start the audio input task */
+    /* Start the audio input task.
+     * Pinned to Core 1 (same as audio_communica/AFE) per the 2026-05-20 CPU
+     * triage: at idle this task is ~0% but during conversation it consumes
+     * ~86% of one core. Previously pinned to Core 0, which then starved
+     * gfx_core (UI) — Core 0 hit 99% utilisation, animations dropped frames.
+     * Co-locating with AFE on Core 1 also avoids cross-core IPI for the
+     * input pipeline. */
     xTaskCreatePinnedToCore([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->AudioInputTask();
         vTaskDelete(NULL);
-    }, "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
+    }, "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 1);
 
     /* Start the audio output task */
     xTaskCreate([](void* arg) {
@@ -283,7 +289,9 @@ void AudioService::AudioInputTask() {
 
         /* Feed the wake word and/or audio processor */
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
-            int samples = 160; // 10ms
+            int samples = 160; // 10ms — tried 20 ms on 2026-05-20, audio_input
+                               // went up not down (probably AFE inner-loop
+                               // chunking interaction), reverted.
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
                 if (bits & AS_EVENT_WAKE_WORD_RUNNING) {

@@ -62,14 +62,12 @@ esp_err_t SystemInfo::PrintTaskCpuUsage(TickType_t xTicksToWait) {
     esp_err_t ret;
     uint32_t total_elapsed_time;
 
-    //Allocate array to store current task states
     start_array_size = uxTaskGetNumberOfTasks() + ARRAY_SIZE_OFFSET;
     start_array = (TaskStatus_t*)malloc(sizeof(TaskStatus_t) * start_array_size);
     if (start_array == NULL) {
         ret = ESP_ERR_NO_MEM;
         goto exit;
     }
-    //Get current task states
     start_array_size = uxTaskGetSystemState(start_array, start_array_size, &start_run_time);
     if (start_array_size == 0) {
         ret = ESP_ERR_INVALID_SIZE;
@@ -78,65 +76,166 @@ esp_err_t SystemInfo::PrintTaskCpuUsage(TickType_t xTicksToWait) {
 
     vTaskDelay(xTicksToWait);
 
-    //Allocate array to store tasks states post delay
     end_array_size = uxTaskGetNumberOfTasks() + ARRAY_SIZE_OFFSET;
     end_array = (TaskStatus_t*)malloc(sizeof(TaskStatus_t) * end_array_size);
     if (end_array == NULL) {
         ret = ESP_ERR_NO_MEM;
         goto exit;
     }
-    //Get post delay task states
     end_array_size = uxTaskGetSystemState(end_array, end_array_size, &end_run_time);
     if (end_array_size == 0) {
         ret = ESP_ERR_INVALID_SIZE;
         goto exit;
     }
 
-    //Calculate total_elapsed_time in units of run time stats clock period.
     total_elapsed_time = (end_run_time - start_run_time);
     if (total_elapsed_time == 0) {
         ret = ESP_ERR_INVALID_STATE;
         goto exit;
     }
 
-    printf("| Task | Run Time | Percentage\n");
-    //Match each task in start_array to those in the end_array
-    for (int i = 0; i < start_array_size; i++) {
-        int k = -1;
-        for (int j = 0; j < end_array_size; j++) {
-            if (start_array[i].xHandle == end_array[j].xHandle) {
-                k = j;
-                //Mark that task have been matched by overwriting their handles
-                start_array[i].xHandle = NULL;
-                end_array[j].xHandle = NULL;
-                break;
+    {
+        struct Row {
+            char name[configMAX_TASK_NAME_LEN];
+            uint32_t cpu_pct_x10;     // % * 10 across all cores
+            int8_t   core_aff;        // 0, 1, or -1 (no affinity)
+            uint8_t  prio;
+            uint32_t stack_hwm_words;
+        };
+        const int max_rows = start_array_size;
+        Row* rows = (Row*)malloc(sizeof(Row) * max_rows);
+        if (rows == NULL) {
+            ret = ESP_ERR_NO_MEM;
+            goto exit;
+        }
+        int n_rows = 0;
+
+        const uint32_t denom = total_elapsed_time * CONFIG_FREERTOS_NUMBER_OF_CORES;
+        for (UBaseType_t i = 0; i < start_array_size; i++) {
+            int k = -1;
+            for (UBaseType_t j = 0; j < end_array_size; j++) {
+                if (start_array[i].xHandle == end_array[j].xHandle) {
+                    k = j;
+                    start_array[i].xHandle = NULL;
+                    end_array[j].xHandle = NULL;
+                    break;
+                }
             }
+            if (k < 0) continue;
+            Row& r = rows[n_rows++];
+            strncpy(r.name, start_array[i].pcTaskName, sizeof(r.name) - 1);
+            r.name[sizeof(r.name) - 1] = '\0';
+            uint32_t delta = end_array[k].ulRunTimeCounter - start_array[i].ulRunTimeCounter;
+            r.cpu_pct_x10 = denom ? (uint32_t)(((uint64_t)delta * 1000ULL) / denom) : 0;
+            r.prio = (uint8_t)end_array[k].uxCurrentPriority;
+            r.stack_hwm_words = end_array[k].usStackHighWaterMark;
+#if CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID
+            BaseType_t aff = end_array[k].xCoreID;
+            r.core_aff = (aff == tskNO_AFFINITY) ? -1 : (int8_t)aff;
+#else
+            r.core_aff = -2;  // not available
+#endif
         }
-        //Check if matching task found
-        if (k >= 0) {
-            uint32_t task_elapsed_time = end_array[k].ulRunTimeCounter - start_array[i].ulRunTimeCounter;
-            uint32_t percentage_time = (task_elapsed_time * 100UL) / (total_elapsed_time * CONFIG_FREERTOS_NUMBER_OF_CORES);
-            printf("| %-16s | %8lu | %4lu%%\n", start_array[i].pcTaskName, task_elapsed_time, percentage_time);
+
+        // Sort by CPU% descending (simple insertion sort; <40 rows typical)
+        for (int i = 1; i < n_rows; i++) {
+            Row tmp = rows[i];
+            int j = i;
+            while (j > 0 && rows[j - 1].cpu_pct_x10 < tmp.cpu_pct_x10) {
+                rows[j] = rows[j - 1];
+                j--;
+            }
+            rows[j] = tmp;
         }
+
+        printf("[Stats] === window=%lu units numCores=%d ===\n",
+               (unsigned long)total_elapsed_time, (int)CONFIG_FREERTOS_NUMBER_OF_CORES);
+        printf("[Stats] %-16s %4s %4s %7s %8s\n",
+               "TaskName", "Aff", "Pri", "CPU%", "StkHWM");
+        for (int i = 0; i < n_rows; i++) {
+            const Row& r = rows[i];
+            const char* aff_str;
+            if (r.core_aff == -1) aff_str = "*";
+            else if (r.core_aff == -2) aff_str = "?";
+            else if (r.core_aff == 0) aff_str = "0";
+            else if (r.core_aff == 1) aff_str = "1";
+            else aff_str = "??";
+            printf("[Stats] %-16s %4s %4u %5lu.%lu %8lu\n",
+                   r.name, aff_str, (unsigned)r.prio,
+                   (unsigned long)(r.cpu_pct_x10 / 10),
+                   (unsigned long)(r.cpu_pct_x10 % 10),
+                   (unsigned long)r.stack_hwm_words);
+        }
+
+        // Heap snapshot in same block for correlation
+        int free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        int min_int = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+        int free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        printf("[Stats] heap_int_free=%d heap_int_min=%d psram_free=%d\n",
+               free_int, min_int, free_psram);
+
+        free(rows);
     }
 
-    //Print unmatched tasks
-    for (int i = 0; i < start_array_size; i++) {
+    for (UBaseType_t i = 0; i < start_array_size; i++) {
         if (start_array[i].xHandle != NULL) {
-            printf("| %s | Deleted\n", start_array[i].pcTaskName);
+            printf("[Stats] %s | Deleted\n", start_array[i].pcTaskName);
         }
     }
-    for (int i = 0; i < end_array_size; i++) {
+    for (UBaseType_t i = 0; i < end_array_size; i++) {
         if (end_array[i].xHandle != NULL) {
-            printf("| %s | Created\n", end_array[i].pcTaskName);
+            printf("[Stats] %s | Created\n", end_array[i].pcTaskName);
         }
     }
     ret = ESP_OK;
 
-exit:    //Common return path
+exit:
     free(start_array);
     free(end_array);
     return ret;
+}
+
+namespace {
+struct StatsPrinterArgs {
+    uint32_t period_ms;
+};
+
+void StatsPrinterTaskEntry(void* arg) {
+    StatsPrinterArgs* a = static_cast<StatsPrinterArgs*>(arg);
+    const uint32_t period_ms = a->period_ms;
+    delete a;
+    // Sample window slightly shorter than period so the printer wakes,
+    // prints, then sleeps the remainder. Floor at 1 second.
+    const uint32_t window_ms = period_ms > 1500 ? period_ms - 500 : 1000;
+    for (;;) {
+        SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(window_ms));
+        if (period_ms > window_ms) {
+            vTaskDelay(pdMS_TO_TICKS(period_ms - window_ms));
+        }
+    }
+}
+}  // namespace
+
+void SystemInfo::StartStatsPrinter(uint32_t period_ms) {
+    static bool started = false;
+    if (started || period_ms == 0) return;
+    started = true;
+    StatsPrinterArgs* args = new StatsPrinterArgs{period_ms};
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        StatsPrinterTaskEntry,
+        "stats_printer",
+        4096,
+        args,
+        1,             // very low priority so it never perturbs measurement
+        nullptr,
+        0);            // pin to Core 0 (network core); printf to UART lives there anyway
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "StartStatsPrinter: task create failed");
+        delete args;
+        started = false;
+    } else {
+        ESP_LOGI(TAG, "StatsPrinter started, period=%lu ms", (unsigned long)period_ms);
+    }
 }
 
 void SystemInfo::PrintTaskList() {

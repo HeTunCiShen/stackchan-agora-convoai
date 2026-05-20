@@ -77,14 +77,10 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     out_codec_if_ = aw88298_codec_new(&aw88298_cfg);
     assert(out_codec_if_ != NULL);
 
-    // Smart Boost stays disabled (REG61 keeps the init default 0x0673). The
-    // boost converter raises Class-D headroom for loud output, but its DC-DC
-    // switching couples EMI into I2S/MCU clocking on this board and causes
-    // audible periodic "音截断了一下" artifacts (see header comment on the
-    // AW88298 trade-off). If a future demo decides loudness > smoothness, the
-    // re-enable is one register write:
-    //     out_codec_if_->set_reg(out_codec_if_, 0x61, 0x6673);
-    // Accept the EMI choppy as the cost.
+    // Smart Boost is written later, in EnableOutput(true), because the
+    // AW88298 driver's open() (called from esp_codec_dev_open) does:
+    //   aw88298_write_reg(codec, AW88298_BSTCTRL2_REG61, 0x0673);  // boost OFF
+    // which would clobber any write we make here. See EnableOutput().
 
     esp_codec_dev_cfg_t dev_cfg = {
         .dev_type = ESP_CODEC_DEV_TYPE_OUT,
@@ -278,6 +274,24 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
         output_volume_ = 75;
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
         ESP_LOGI(TAG, "Output volume applied: %d / 100 (AW88298 ceiling — see constructor)", output_volume_);
+
+        // 2026-05-20 retry: Smart Boost ON (REG61 = 0x6673) AFTER open so it
+        // sticks (aw88298_open writes 0x0673 = boost OFF as its init step).
+        // Goal: more PVDD headroom for Class-D → linear output → AEC actually
+        // cancels echo → cloud Sentino stops barging in on us. Earlier attempt
+        // wrote before open and got clobbered (audible: volume unchanged,
+        // mic still clipped to INT16 max during AI playback).
+        {
+            const int kRegSmartBoostCtrl = 0x61;
+            const int kRegValBoostOn = 0x6673;
+            // const int kRegValBoostOff = 0x0673;  // flip here if EMI clicks return
+            const audio_codec_if_t* codec_if = out_codec_if_;
+            if (codec_if != nullptr && codec_if->set_reg != nullptr) {
+                int boost_ret = codec_if->set_reg(codec_if, kRegSmartBoostCtrl, kRegValBoostOn);
+                ESP_LOGI(TAG, "AW88298 Smart Boost write (post-open): reg=0x%02x val=0x%04x ret=%d",
+                    kRegSmartBoostCtrl, kRegValBoostOn, boost_ret);
+            }
+        }
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }

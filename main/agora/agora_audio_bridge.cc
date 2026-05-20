@@ -13,6 +13,11 @@ namespace {
 constexpr char kTag[] = "AgoraAudio";
 constexpr uint32_t kCaptureTaskStackSize = 4096;
 
+// Downlink slow-path diagnostic. Off during the 2026-05-20 CPU triage
+// because the warnings flood the console; flip to 1 to bring them back
+// when validating a fix.
+#define AGORA_BRIDGE_DOWNLINK_DIAG 0
+
 int16_t GetChannelPeakAbs(const std::vector<int16_t>& raw, int input_channels, int channel_index) {
     int16_t peak = 0;
     if (input_channels <= 0 || channel_index < 0 || channel_index >= input_channels) {
@@ -225,6 +230,7 @@ void AgoraAudioBridge::PushIncomingPcm(const void* data, size_t len) {
     const int64_t total_us = t_done_us - t_entry_us;
     const int64_t output_us = t_done_us - t_resampled_us;
     const int64_t resample_us = t_resampled_us - t_entry_us;
+#if AGORA_BRIDGE_DOWNLINK_DIAG
     if (total_us > 25000 || inter_call_us > 30000) {
         // Cast to int — ESP-IDF newlib-nano printf doesn't support %lld and silently
         // corrupts the va_list, garbling subsequent args. Our timings fit in int.
@@ -233,6 +239,11 @@ void AgoraAudioBridge::PushIncomingPcm(const void* data, size_t len) {
             static_cast<int>(output_us), static_cast<int>(total_us),
             static_cast<unsigned>(len));
     }
+#else
+    (void)total_us;
+    (void)output_us;
+    (void)resample_us;
+#endif
 }
 
 void AgoraAudioBridge::SendOutgoingPcm(std::vector<int16_t>&& mono) {

@@ -13,6 +13,14 @@
 #include <driver/gpio.h>
 
 #define AUDIO_INPUT_REFERENCE    false
+// Reverted from 16 kHz back to 24 kHz on 2026-05-20: the 16 kHz attempt
+// (to eliminate the input/output resamplers) made audio significantly
+// worse — downlink frames went erratic (0,4,0,19...), AgoraRTC reported
+// "missed" frames, and audio_input *went up* instead of down. Likely
+// the AW88298 / ES7210 codec init sequence in this stack assumes 24 kHz
+// (Class-D smart-PA tuning is rate-sensitive — see
+// project_audio_interruption_rootcause memory). Stay at 24 kHz; CPU
+// optimization will have to come from elsewhere.
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 

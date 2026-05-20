@@ -95,7 +95,15 @@ static emote_handle_t InitializeEmote(const esp_lcd_panel_handle_t panel, const 
         .task = {
             .task_priority = 5,
             .task_stack = 6 * 1024,
-            .task_affinity = 0,
+            // 2026-05-20: moved gfx_core from Core 0 → Core 1 on the off-core
+            // AFE branch. Core 0 is saturated by afe_feed (~38 %); at affinity
+            // 0 gfx_core only got 5 % of total (10 % of Core 0) which wasn't
+            // enough for smooth 30 fps animation. Core 1 has ~20 % idle
+            // headroom under AgoraRTC + RTCCB + audio_communica, plenty for
+            // gfx_core's ~5 % share. Trade: AgoraRTC etc. on Core 1 may see
+            // a tick of jitter when gfx_core preempts audio_communica
+            // (prio 5 vs prio 4) but communica runs <3 % so it's invisible.
+            .task_affinity = 1,
             .task_stack_in_ext = false,
         },
         .flush_cb = OnFlushCallback,

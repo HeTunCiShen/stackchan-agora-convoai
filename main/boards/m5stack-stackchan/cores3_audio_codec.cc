@@ -41,7 +41,15 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     // Default is only honoured on fresh flash (no "audio/output_volume" NVS
     // key); AudioCodec::Start() reads the stored value on provisioned units,
     // so EnableOutput() below also re-clamps to 75 to defeat older NVS values.
-    input_gain_ = 30;
+    // mic_gain 24 dB (was 30 dB). The 30 dB setting caused ADC clipping on
+    // the sync-Feed branch (peak=32767 in AgoraAudio Uplink diag during
+    // loud AI syllables). Once the mic ADC saturates, AEC FIR can't model
+    // the in-band nonlinear distortion. Cherry-picked from feature/m5stack-stackchan
+    // (c4221c9) to test whether removing clipping also rescues the async-AFE
+    // path here — the async branch had been failing AEC convergence in 3-4s
+    // cycles, but it's plausible some of that "AEC failure" was actually
+    // unrecoverable clipped input, not the queue's mic/ref timing drift.
+    input_gain_ = 24;
     output_volume_ = 75;
 
     CreateDuplexChannels(mclk, bclk, ws, dout, din);

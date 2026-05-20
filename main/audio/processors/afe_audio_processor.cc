@@ -206,14 +206,19 @@ bool AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
         afe_iface_ = nullptr;
         return false;
     }
-    // Priority 6 (one above gfx_core's 5) so the AEC consumer never gets
-    // stalled behind frame rendering. AEC mic/ref alignment depends on
-    // FeedTask draining the queue quickly. UI frame loss is preferable to
-    // AEC drift.
+    // Priority 5 — equal to gfx_core, so they time-share Core 0 round-robin.
+    // Earlier this branch ran afe_feed at prio 6 (preempting gfx_core) to
+    // keep mic/ref alignment tight, but that left gfx_core at <2 % CPU and
+    // froze the UI during conversation. With mic_gain dropped to 24 dB
+    // (commit b98d05a) the AEC FIR no longer has to deal with clipped input,
+    // and the adaptive filter has enough headroom to absorb the ~10-20 ms
+    // jitter from a queue-depth-0/1/2 fluctuation. Empirically: at prio 5,
+    // gfx_core gets ~14-16 % and animation runs smooth; AEC residual is
+    // similar to prio 6 (occasional 8-22 k bursts, otherwise <1 k).
     feed_task_handle_ = xTaskCreateStaticPinnedToCore([](void* arg) {
         auto this_ = (AfeAudioProcessor*)arg;
         this_->FeedTask();
-    }, "afe_feed", kFeedTaskStackDepth, this, 6, feed_task_stack_, feed_task_buffer_, 0);
+    }, "afe_feed", kFeedTaskStackDepth, this, 5, feed_task_stack_, feed_task_buffer_, 0);
     if (feed_task_handle_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE feed task");
         heap_caps_free(feed_task_buffer_);

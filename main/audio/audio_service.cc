@@ -293,7 +293,29 @@ void AudioService::AudioInputTask() {
                                // went up not down (probably AFE inner-loop
                                // chunking interaction), reverted.
             std::vector<int16_t> data;
+
+            // [DIAG-AUDIO-INPUT-JITTER 2026-05-20] Detect if Core 1 contention
+            // (gfx_core / Agora) is starving this task. Expected inter_call
+            // ~10ms (one 160-sample @ 16kHz frame). Threshold-gated to keep
+            // log volume low: only warn on >30ms gaps, and throttle to one
+            // print per 500ms so the UART doesn't drown out other diag.
+            static int64_t s_last_entry_us = 0;
+            static int64_t s_last_warn_us = 0;
+            const int64_t t_entry_us = esp_timer_get_time();
+            const int64_t inter_call_us = (s_last_entry_us > 0) ? (t_entry_us - s_last_entry_us) : 0;
+            s_last_entry_us = t_entry_us;
+
             if (ReadAudioData(data, 16000, samples)) {
+                const int64_t t_read_done_us = esp_timer_get_time();
+                const int64_t read_us = t_read_done_us - t_entry_us;
+                const bool slow_gap = inter_call_us > 30000;
+                const bool slow_read = read_us > 25000;
+                if ((slow_gap || slow_read) && (t_entry_us - s_last_warn_us > 500000)) {
+                    s_last_warn_us = t_entry_us;
+                    ESP_LOGW(TAG, "audio_input slow: inter_call=%dus read=%dus",
+                        (int)inter_call_us, (int)read_us);
+                }
+
                 if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
                     wake_word_->Feed(data);
                 }

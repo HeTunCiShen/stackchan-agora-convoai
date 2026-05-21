@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <algorithm>
 #include <cstring>
 
@@ -354,7 +355,15 @@ void AfeAudioProcessor::FeedReference(std::vector<int16_t>&& data) {
 
     reference_buffer_.insert(reference_buffer_.end(), data.begin(), data.end());
     const size_t feed_size = afe_iface_->get_feed_chunksize(afe_data_);
-    const size_t max_reference_samples = feed_size * 20;
+    // 2026-05-20: was feed_size * 20 (~320ms). With Agora downlink bursting at
+    // session start, ref_buf saturated at 5120 and stayed there — pairing AEC
+    // FIR with reference tap'd ~300ms before current mic, far beyond AFE_TYPE_VC
+    // filter budget. Capping to feed_size * 10 (~160ms) keeps the physical lag
+    // between ref[0] and mic[0] within filter-trackable range while not pinning
+    // the buffer to the cap (which made trim memmoves happen on every Agora
+    // downlink callback and correlated with new local-audio-truncation symptom
+    // at feed_size * 6).
+    const size_t max_reference_samples = feed_size * 10;
     if (reference_buffer_.size() > max_reference_samples) {
         reference_buffer_.erase(reference_buffer_.begin(),
             reference_buffer_.begin() + (reference_buffer_.size() - max_reference_samples));
@@ -524,6 +533,25 @@ void AfeAudioProcessor::FeedSoftwareReferenceFramesLocked(size_t feed_size) {
     const size_t ref_available_total = ref_local.size();
     const int16_t* const mic_base_ptr = input_buffer_.data();
     const int16_t* const ref_base_ptr = ref_available_total ? ref_local.data() : nullptr;
+
+    // [DIAG-AEC-PAIRING 2026-05-20] Watch ref/mic balance to confirm the cap
+    // change keeps ref_buf in the AFE-trackable range. STARVED is always
+    // printed; healthy heartbeat throttled to 2s to keep log volume low.
+    {
+        static int64_t s_last_diag_us = 0;
+        const int64_t t_now_us = esp_timer_get_time();
+        const size_t mic_samples_per_channel = input_buffer_.size() / near_end_channels;
+        const bool starved = ref_available_total + feed_size < mic_samples_per_channel;
+        const bool heartbeat = (t_now_us - s_last_diag_us) > 2000000;
+        if (starved || heartbeat) {
+            s_last_diag_us = t_now_us;
+            ESP_LOGW(TAG, "AEC pair: mic=%u ref=%u chunk=%u%s",
+                (unsigned)mic_samples_per_channel,
+                (unsigned)ref_available_total,
+                (unsigned)feed_size,
+                starved ? " STARVED" : "");
+        }
+    }
 
     while ((input_buffer_.size() - mic_consumed) >= mic_chunk_size) {
         const int16_t* const mic_src = mic_base_ptr + mic_consumed;
